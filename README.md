@@ -1,5 +1,7 @@
 # Red Auction — Live Auction in Blood (`pkg/ui` + `ui.web`)
 
+**Live demo (GitHub Pages):** [https://gmugando.github.io/blood-auction/](https://gmugando.github.io/blood-auction/) — hosted free on GitHub Pages from the `gh-pages` branch (open in Chrome or Edge with WebGPU). Republish updates with `.\scripts\deploy-pages.ps1`.
+
 ![Live auction UI running in Chrome via ui.web and WebGPU](docs/screenshot.png)
 
 A browser live-auction app written in [Blood](https://github.com/anomalyco/blood) (`v0.0.25`) using `pkg/ui`, rendered in the browser through `ui.web` (`host.js` / `window.js` / `render.js` driving `web/surface.wasm`, with zero Wasm imports).
