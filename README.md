@@ -1,5 +1,7 @@
 # Red Auction — Live Auction in Blood (`pkg/ui` + `ui.web`)
 
+![Live auction UI running in Chrome via ui.web and WebGPU](docs/screenshot.png)
+
 A browser live-auction app written in [Blood](https://github.com/anomalyco/blood) (`v0.0.25`) using `pkg/ui` rendered in the browser through `ui.web` (`host.js` / `window.js` / `render.js` driving `web/surface.wasm`).
 
 - **One item**: *1968 Diver Chronograph* (Lot 1).
@@ -21,6 +23,9 @@ To restart it later (from `C:\Dev\red-auction`):
 
 ```powershell
 node .\scripts\serve.mjs --port 8080 --host 127.0.0.1
+
+# To refresh docs/screenshot.png from the running local server:
+node .\scripts\screenshot.mjs http://127.0.0.1:8080/ docs/screenshot.png
 ```
 
 The page boots `surface.wasm` with **zero Wasm imports**, renders through `ui.web`'s `host.js`/`window.js` (WebGPU via `ui.wgsl`, with Canvas 2D fallback in `render.js`), arms its own `cmds.after(200ms, Msg.Tick)` timer loop, runs simulated bidders, extends close on late bids, latches closed, stops timers when closed, shows the single winner (or "No bids"), hides all bid buttons after close, and offers **Restart lot** to open a fresh lot.
