@@ -1,5 +1,11 @@
 /// Property-based tests (`verify.property` over `std.Tape`) for auction safety properties.
-namespace auction
+/// Lives in namespace `auction.property_tests` so all `Config`/`Auction` values come from
+/// public constructors/transitions rather than field writes.
+namespace auction.property_tests
+
+priv fn prop_cfg(opening: u64, inc_raw: u64, dur_ns: u64) -> auction.Config {
+    auction.config_new(opening, auction.Increment(inc_raw), dur_ns) ?? auction.default_config()
+}
 
 priv fn next_walk_time(mut t: std.Tape, now_ns: u64, ends_ns: u64) -> u64 {
     let mode = t.uint_span(0u64, 4u64)
@@ -9,6 +15,9 @@ priv fn next_walk_time(mut t: std.Tape, now_ns: u64, ends_ns: u64) -> u64 {
     } else if mode == 1u64 {
         // Exactly on the deadline boundary.
         ends_ns
+    } else if mode == 2u64 {
+        // Exact 30s-remaining boundary when still live.
+        if ends_ns > now_ns + auction.WINDOW_NS { ends_ns - auction.WINDOW_NS } else { now_ns }
     } else {
         now_ns.saturating_add(t.uint_span(0u64, 4_000_000_000u64))
     }
@@ -17,12 +26,12 @@ priv fn next_walk_time(mut t: std.Tape, now_ns: u64, ends_ns: u64) -> u64 {
 
 test "property: no bid is accepted at or after close and rejections never mutate price or leader" {
     verify.property(.{ name: "no_bid_after_close", trials: 1000 }, { mut t =>
-        let opening = t.uint_span(1u64, 500u64)
-        let inc_raw = t.uint_span(1u64, 100u64)
+        let opening = t.uint_span(4u64, 20u64) * 25u64
+        let inc_raw = t.uint_span(1u64, 4u64) * 25u64
         let dur_s = t.uint_span(5u64, 120u64)
-        let cfg = Config { opening, increment: Increment(inc_raw), duration_ns: dur_s * 1_000_000_000u64 }
+        let cfg = prop_cfg(opening, inc_raw, dur_s * 1_000_000_000u64)
         let start_ns = t.uint_span(0u64, 1_000_000_000u64)
-        let a = open_at(cfg, start_ns)
+        let a = auction.open_at(cfg, start_ns)
         let now_ns = start_ns
         let steps = t.uint_span(1u64, 40u64)
         let ok = true
@@ -30,19 +39,22 @@ test "property: no bid is accepted at or after close and rejections never mutate
         while i < steps {
             let next_now = next_walk_time(mut t, now_ns, a.ends_at_ns)
             let who_raw = t.uint_span(0u64, 5u64)
-            let amt_raw = t.uint_span(0u64, 3000u64)
-            let was_closed = is_closed(a, next_now)
-            let res = try_bid_at(a, who_raw, amt_raw, cfg, next_now)
+            // Mix on-ladder amounts (valid `Bid`s) with arbitrary raw off-ladder fuzz.
+            let raw_mode = t.uint_span(0u64, 3u64)
+            let amt_raw: u64 = if raw_mode == 0u64 { t.uint_span(0u64, 300u64) } else { t.uint_span(0u64, 120u64) * 25u64 }
+            let was_closed = a.closed || next_now >= a.ends_at_ns
+            // Cross-check `is_closed` itself against the direct predicate.
+            if auction.is_closed(a, next_now) != was_closed { ok = false }
+            let res = auction.try_bid_at(a, who_raw, amt_raw, cfg, next_now)
 
-            // Core close property: if closed (or now >= deadline), NO bid is ever accepted.
-            if (was_closed || next_now >= a.ends_at_ns) && (res.outcome is .Accepted { .. }) { ok = false }
+            // Core close property: if closed or now >= deadline, NO bid is ever accepted.
+            if was_closed && (res.outcome is .Accepted { .. }) { ok = false }
 
-            // Invalid refinement inputs (`0` amount or `0` bidder) are always rejected `InvalidAmount`
-            // and never mutate the auction.
-            if amt_raw == 0u64 || who_raw == 0u64 {
+            let fails_refinement = auction.Bid.check(amt_raw) is Option.None || who_raw == 0u64
+            if fails_refinement {
                 if !(res.outcome is .Rejected(.InvalidAmount)) || res.next != a { ok = false }
-            } else if was_closed || next_now >= a.ends_at_ns {
-                // With valid refined inputs, close rejection is specifically `AfterClose` and latches `closed`.
+            } else if was_closed {
+                // Valid refined inputs at/after close are specifically `AfterClose` and latch `closed`.
                 if !(res.outcome is .Rejected(.AfterClose)) || !res.next.closed { ok = false }
             }
 
@@ -54,16 +66,17 @@ test "property: no bid is accepted at or after close and rejections never mutate
                 },
                 .Accepted { amount, .. } => {
                     if was_closed { ok = false }
-                    if amount != amt_raw || res.next.high_bid != amount || res.next.high_bidder != who_raw { ok = false }
+                    if amount != amt_raw || amount % 25u64 != 0u64 || amount < 100u64 { ok = false }
+                    if res.next.high_bid != amount || res.next.high_bidder != who_raw { ok = false }
                     if res.next.bid_count != a.bid_count + 1u64 { ok = false }
                 },
             }
 
             // Refined entry point `place_bid_at` agrees with `try_bid_at` whenever inputs refine.
-            match Bid.check(amt_raw) {
-                .Some(b) => match BidderId.check(who_raw) {
+            match auction.Bid.check(amt_raw) {
+                .Some(b) => match auction.BidderId.check(who_raw) {
                     .Some(id) => {
-                        let refined_res = place_bid_at(a, id, b, cfg, next_now)
+                        let refined_res = auction.place_bid_at(a, id, b, cfg, next_now)
                         if refined_res.outcome != res.outcome { ok = false }
                     },
                     .None => (),
@@ -79,13 +92,13 @@ test "property: no bid is accepted at or after close and rejections never mutate
     })
 }
 
-test "property: accepted bids strictly raise price by at least increment and obey the 30s extension rule" {
+test "property: accepted bids raise price by >= increment and obey exact top-up extension law" {
     verify.property(.{ name: "price_and_extension_law", trials: 1000 }, { mut t =>
-        let opening = t.uint_span(10u64, 300u64)
-        let inc_raw = t.uint_span(1u64, 50u64)
+        let opening = t.uint_span(4u64, 12u64) * 25u64
+        let inc_raw = t.uint_span(1u64, 3u64) * 25u64
         let dur_s = t.uint_span(20u64, 100u64)
-        let cfg = Config { opening, increment: Increment(inc_raw), duration_ns: dur_s * 1_000_000_000u64 }
-        let a = open_at(cfg, 0u64)
+        let cfg = prop_cfg(opening, inc_raw, dur_s * 1_000_000_000u64)
+        let a = auction.open_at(cfg, 0u64)
         let now_ns = 0u64
         let steps = t.uint_span(2u64, 35u64)
         let ok = true
@@ -93,21 +106,21 @@ test "property: accepted bids strictly raise price by at least increment and obe
         while i < steps {
             let next_now = next_walk_time(mut t, now_ns, a.ends_at_ns)
             let who_raw = t.uint_span(1u64, 4u64)
-            // Draw amounts straddling below/at/above the minimum next bid.
-            let floor = min_next_raw(a, cfg) ?? opening
+            // Draw on-ladder amounts straddling below/at/above minimum next bid in $25 steps.
+            let floor = auction.min_next_raw(a, cfg) ?? opening
             let delta = t.uint_span(0u64, 20u64)
             let amt_raw: u64 = if delta < 10u64 {
-                let back = 10u64 - delta
-                if floor > back { floor - back } else { 1u64 }
+                let back = (10u64 - delta) * 25u64
+                if floor > back { floor - back } else { 25u64 }
             } else {
-                floor.saturating_add(delta - 10u64)
+                floor.saturating_add((delta - 10u64) * 25u64)
             }
             let prev_high = a.high_bid
             let prev_ends = a.ends_at_ns
             let prev_count = a.bid_count
-            let was_live = is_live(a, next_now)
-            let rem_before = remaining_ns(a, next_now)
-            let res = try_bid_at(a, who_raw, amt_raw, cfg, next_now)
+            let was_live = a.closed == false && next_now < prev_ends
+            let rem_before = auction.remaining_ns(a, next_now)
+            let res = auction.try_bid_at(a, who_raw, amt_raw, cfg, next_now)
 
             match res.outcome {
                 .Accepted { amount, extended, ends_at_ns } => {
@@ -116,14 +129,18 @@ test "property: accepted bids strictly raise price by at least increment and obe
                     if prev_high > 0u64 && amount - prev_high < inc_raw { ok = false }
                     if res.next.high_bid <= prev_high { ok = false }
                     if res.next.high_bidder != who_raw || res.next.bid_count != prev_count + 1u64 { ok = false }
-                    // Extension law: inside final 30s close must be >= now + 30s; outside it must not move.
-                    if rem_before <= WINDOW_NS {
-                        if ends_at_ns < next_now + EXTENSION_NS { ok = false }
+                    // Exact top-up law: close never decreases and never exceeds now + 30s from top-up.
+                    if ends_at_ns < prev_ends || ends_at_ns < next_now + auction.WINDOW_NS { ok = false }
+                    if rem_before < auction.WINDOW_NS {
+                        // Strictly inside (<30s left): deadline moves to exactly `now + 30s`.
+                        if ends_at_ns != next_now + auction.EXTENSION_NS || !extended { ok = false }
+                    } else if rem_before == auction.WINDOW_NS {
+                        // Exact 30s remaining: deadline already equals now + 30s, so it stays.
+                        if ends_at_ns != prev_ends || extended { ok = false }
                     } else {
-                        if ends_at_ns != prev_ends { ok = false }
+                        // Outside window (>30s left): deadline untouched.
+                        if ends_at_ns != prev_ends || extended { ok = false }
                     }
-                    if extended != (ends_at_ns > prev_ends) { ok = false }
-                    if next_now + WINDOW_NS > ends_at_ns { ok = false }
                 },
                 .Rejected(_) => {
                     if res.next.high_bid != prev_high || res.next.bid_count != prev_count || res.next.high_bidder != a.high_bidder {
@@ -139,7 +156,7 @@ test "property: accepted bids strictly raise price by at least increment and obe
     })
 }
 
-priv fn winner_raw(o: Option<BidderId>) -> u64 {
+priv fn winner_raw(o: Option<auction.BidderId>) -> u64 {
     match o {
         .Some(id) => { let x: u64 = id; x },
         .None => 0u64,
@@ -148,8 +165,8 @@ priv fn winner_raw(o: Option<BidderId>) -> u64 {
 
 test "property: at most one winner, and a closed auction's winner never changes" {
     verify.property(.{ name: "single_stable_winner", trials: 1000 }, { mut t =>
-        let cfg = Config { opening: t.uint_span(1u64, 100u64), increment: Increment(t.uint_span(1u64, 25u64)), duration_ns: t.uint_span(10u64, 90u64) * 1_000_000_000u64 }
-        let a = open_at(cfg, 0u64)
+        let cfg = prop_cfg(t.uint_span(4u64, 10u64) * 25u64, t.uint_span(1u64, 2u64) * 25u64, t.uint_span(10u64, 90u64) * 1_000_000_000u64)
+        let a = auction.open_at(cfg, 0u64)
         let now_ns = 0u64
         let steps = t.uint_span(0u64, 30u64)
         let ok = true
@@ -157,20 +174,20 @@ test "property: at most one winner, and a closed auction's winner never changes"
         while i < steps {
             let next_now = next_walk_time(mut t, now_ns, a.ends_at_ns)
             let who_raw = t.uint_span(1u64, 4u64)
-            let amt_raw = t.uint_span(1u64, 2000u64)
-            a = try_bid_at(a, who_raw, amt_raw, cfg, next_now).next
+            let amt_raw = t.uint_span(4u64, 80u64) * 25u64
+            a = auction.try_bid_at(a, who_raw, amt_raw, cfg, next_now).next
             now_ns = next_now
-            // While live, `winner` is always `.None`.
-            if is_live(a, now_ns) && !(winner(a, now_ns) is Option.None) { ok = false }
+            // While live (`!closed && now < deadline`), `winner` is always `.None`.
+            if !(a.closed || now_ns >= a.ends_at_ns) && !(auction.winner(a, now_ns) is Option.None) { ok = false }
             i = i + 1u64
         }
 
         // Move to or past close and latch it.
         let after_close_t = a.ends_at_ns.saturating_add(t.uint_span(0u64, 10_000_000_000u64))
-        a = sync_at(a, after_close_t)
-        if !a.closed || !is_closed(a, after_close_t) { ok = false }
+        a = auction.sync_at(a, after_close_t)
+        if !a.closed || after_close_t < a.ends_at_ns { ok = false }
 
-        let w1 = winner(a, after_close_t)
+        let w1 = auction.winner(a, after_close_t)
         if a.bid_count == 0u64 {
             if !(w1 is Option.None) || a.high_bidder != 0u64 { ok = false }
         } else {
@@ -183,15 +200,15 @@ test "property: at most one winner, and a closed auction's winner never changes"
             }
         }
 
-        // Once closed, hammer with further bids and time advances: winner must never change.
+        // Once closed, hammer with valid on-ladder bids and later times: winner must never change.
         for k in 1u64..12u64 {
             let t_k = after_close_t + k * 500_000_000u64
             let who = k % 4u64 + 1u64
-            let res = try_bid_at(a, who, 5000u64 + k, cfg, t_k)
+            let res = auction.try_bid_at(a, who, 5000u64 + 25u64 * k, cfg, t_k)
             if !(res.outcome is .Rejected(.AfterClose)) { ok = false }
-            let synced = sync_at(res.next, t_k)
+            let synced = auction.sync_at(res.next, t_k)
             if synced.high_bidder != a.high_bidder || synced.high_bid != a.high_bid { ok = false }
-            let wk = winner(synced, t_k)
+            let wk = auction.winner(synced, t_k)
             if winner_raw(wk) != winner_raw(w1) { ok = false }
         }
         ok
@@ -200,32 +217,34 @@ test "property: at most one winner, and a closed auction's winner never changes"
 
 test "property: simulated bidder policy never violates refinement, cap, or live-window rules" {
     verify.property(.{ name: "sim_offer_respects_rules", trials: 1000 }, { mut t =>
-        let cfg = Config { opening: 100u64, increment: Increment(25u64), duration_ns: 90_000_000_000u64 }
-        let a = open_at(cfg, 0u64)
+        let cfg = auction.default_config()
+        let a = auction.open_at(cfg, 0u64)
         let now_ns = 0u64
         let ok = true
         for _step in 0u64..30u64 {
             now_ns = now_ns.saturating_add(t.uint_span(0u64, 5_000_000_000u64))
-            a = sync_at(a, now_ns)
+            a = auction.sync_at(a, now_ns)
             let slot = t.uint_span(0u64, 3u64)
             let roll = t.uint_span(0u64, 999_999u64)
-            let offered = sim_offer(slot, a, cfg, now_ns, roll)
+            let offered = auction.sim_offer(slot, a, cfg, now_ns, roll)
             match offered {
                 .Some(raw_amt) => {
-                    if slot >= BOT_SLOTS || !is_live(a, now_ns) { ok = false }
-                    if raw_amt < cfg.opening || raw_amt > bot_limit(slot) { ok = false }
+                    if slot >= auction.BOT_SLOTS || !auction.is_live(a, now_ns) { ok = false }
+                    if raw_amt < auction.config_opening(cfg) || raw_amt > auction.bot_limit(slot) { ok = false }
                     if a.high_bid != 0u64 {
-                        let floor = min_next_raw(a, cfg) ?? cfg.opening
+                        let floor = auction.min_next_raw(a, cfg) ?? auction.config_opening(cfg)
                         if raw_amt < floor { ok = false }
                     }
-                    if a.high_bidder == bot_bidder_id(slot) { ok = false }
+                    if a.high_bidder == auction.bot_bidder_id(slot) { ok = false }
                     // Every simulated offer passes the refinement boundary and core bid rules.
-                    match Bid.check(raw_amt) {
+                    match auction.Bid.check(raw_amt) {
                         .Some(b) => {
-                            let res = place_bid_at(a, bot_bidder(slot), b, cfg, now_ns)
+                            let res = auction.place_bid_at(a, auction.bot_bidder(slot), b, cfg, now_ns)
                             if !(res.outcome is .Accepted { .. }) { ok = false }
-                            // Accepted bot bids go through identical rules, including extension.
-                            if remaining_ns(a, now_ns) <= WINDOW_NS && res.next.ends_at_ns - now_ns < WINDOW_NS { ok = false }
+                            // Accepted bot bids guarantee at least 30s remain from bid time.
+                            if auction.remaining_ns(a, now_ns) <= auction.WINDOW_NS {
+                                if res.next.ends_at_ns != now_ns + auction.EXTENSION_NS { ok = false }
+                            }
                         },
                         .None => { ok = false },
                     }

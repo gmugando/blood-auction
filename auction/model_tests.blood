@@ -1,26 +1,30 @@
 /// Exhaustive finite-state model check (`verify.Model` + `verify.spec` + `explore` + `.assert_proved()`)
 /// and fail-first mutation gates (`verify.breaks`).
 ///
-/// Time is advanced only by explicit bounded actions (`Advance` adds 20s, at most 10 times), never by
-/// `Clock.now()`, because `Model.step` is pure. Bid actions use a finite set of fixed `(bidder, amount)`
-/// pairs, so `high_bid` strictly increases on every accepted bid and `bid_count` is bounded by 8.
+/// Oracle independence: the model NEVER calls `is_closed` to decide whether the auction is
+/// closed. Closure is judged directly by `a.closed || now_ns >= a.ends_at_ns`, and the winner
+/// oracle reads `high_bidder`/`bid_count` directly and cross-checks `winner(...)`.
+/// Time advances in 15s steps (`Advance` moves `now_ns` WITHOUT calling `sync_at`, so exact
+/// deadlines are also reached with the `closed` latch still false). 15s divides both 30s and
+/// every `now + 30s` extension deadline, so reachable clocks hit:
+///   - exactly 30s remaining (`remaining_ns == 30s`, deadline must NOT move),
+///   - strictly inside 30s (`remaining_ns == 15s`, close tops up to `now + 30s`),
+///   - exactly on the close deadline (`now_ns == ends_at_ns`), with both unlatched and latched `closed`.
 namespace auction
 
-priv const MODEL_STEP_NS: u64 = 20_000_000_000u64
-priv const MODEL_MAX_STEPS: u64 = 10u64
+priv const MODEL_STEP_NS: u64 = 15_000_000_000u64
+priv const MODEL_MAX_STEPS: u64 = 12u64
 
 @derive(Copy, std.Eq, std.Hash)
 pub enum MAct {
     Advance
     Sync
     B1_100
-    B2_110
-    B1_120
-    B3_130
-    B2_140
-    B3_150
-    B1_160
-    B3_170
+    B2_125
+    B1_150
+    B3_175
+    B2_200
+    B3_225
 }
 
 @derive(Copy, std.Eq)
@@ -28,6 +32,8 @@ pub enum MVariant {
     Sound
     AcceptAfterCloseBug
     WinnerFlipBug
+    /// Models changing `>=` to `>` in `is_closed`: at exact `now == ends_at_ns` (unlatched) bids pass.
+    CloseBoundaryGtBug
 }
 
 @derive(Copy, std.Eq, std.Hash)
@@ -47,7 +53,12 @@ pub struct AuctionModel {
 }
 
 priv fn model_cfg() -> Config {
-    Config { opening: 100u64, increment: Increment(10u64), duration_ns: 90_000_000_000u64 }
+    default_config()
+}
+
+/// Direct oracle predicate — deliberately does NOT call `is_closed` (the code under test).
+priv fn oracle_closed(a: Auction, now_ns: u64) -> bool {
+    a.closed || now_ns >= a.ends_at_ns
 }
 
 /// Plausible buggy bid path: forgets the close guard and accepts after close anyway, while
@@ -64,21 +75,30 @@ priv fn buggy_place_bid(a: Auction, who: BidderId, amt: Bid, cfg: Config, now_ns
     }
 }
 
+/// Exact behavioral equivalent of `now_ns > a.ends_at_ns` instead of `>=` in `is_closed`:
+/// when `now_ns == ends_at_ns` and `closed` is not yet latched, a bid is processed as live.
+priv fn close_gt_place_bid(a: Auction, who: BidderId, amt: Bid, cfg: Config, now_ns: u64) -> BidResult {
+    if !a.closed && now_ns == a.ends_at_ns {
+        let shifted = Auction { ends_at_ns: a.ends_at_ns.saturating_add(1u64), ..a }
+        let r = place_bid_at(shifted, who, amt, cfg, now_ns)
+        return BidResult { next: Auction { ends_at_ns: a.ends_at_ns, ..r.next }, outcome: r.outcome }
+    }
+    place_bid_at(a, who, amt, cfg, now_ns)
+}
+
 priv fn bid_params(a: MAct) -> (u64, u64) {
     match a {
         .B1_100 => (1u64, 100u64),
-        .B2_110 => (2u64, 110u64),
-        .B1_120 => (1u64, 120u64),
-        .B3_130 => (3u64, 130u64),
-        .B2_140 => (2u64, 140u64),
-        .B3_150 => (3u64, 150u64),
-        .B1_160 => (1u64, 160u64),
-        .B3_170 => (3u64, 170u64),
+        .B2_125 => (2u64, 125u64),
+        .B1_150 => (1u64, 150u64),
+        .B3_175 => (3u64, 175u64),
+        .B2_200 => (2u64, 200u64),
+        .B3_225 => (3u64, 225u64),
         _ => (1u64, 100u64),
     }
 }
 
-/// Shared winner/price bookkeeping over a post-transition auction state.
+/// Shared winner/price bookkeeping using ONLY the direct oracle (never `is_closed`/`winner`).
 priv fn observe_state(
     s: MState,
     base_a: Auction,
@@ -89,21 +109,18 @@ priv fn observe_state(
 ) -> MState {
     let locked = s.winner_locked
     let changes = s.winner_changes
-    match winner(base_a, next_now) {
-        .Some(id) => {
-            let wid: u64 = id
+    if oracle_closed(base_a, next_now) {
+        if base_a.bid_count > 0u64 && base_a.high_bidder > 0u64 {
+            let wid = base_a.high_bidder
             if locked == 0u64 {
                 locked = wid
             } else if wid != locked {
                 changes = changes + 1u64
             }
-        },
-        .None => {
+        } else if locked != 0u64 {
             // Once an auction has produced a winner, it must never cease to have that winner.
-            if locked != 0u64 && is_closed(base_a, next_now) {
-                changes = changes + 1u64
-            }
-        },
+            changes = changes + 1u64
+        }
     }
     MState {
         a: base_a,
@@ -135,13 +152,11 @@ impl verify.Model<MState, MAct> for AuctionModel {
         out.push(MAct.Sync)
         // Bids remain legal *actions* to attempt even after close (they must be rejected by core).
         out.push(MAct.B1_100)
-        out.push(MAct.B2_110)
-        out.push(MAct.B1_120)
-        out.push(MAct.B3_130)
-        out.push(MAct.B2_140)
-        out.push(MAct.B3_150)
-        out.push(MAct.B1_160)
-        out.push(MAct.B3_170)
+        out.push(MAct.B2_125)
+        out.push(MAct.B1_150)
+        out.push(MAct.B3_175)
+        out.push(MAct.B2_200)
+        out.push(MAct.B3_225)
     }
 
     fn step(m: Self, s: MState, a: MAct) -> Option<MState> {
@@ -150,8 +165,9 @@ impl verify.Model<MState, MAct> for AuctionModel {
             .Advance => {
                 if s.step_idx >= MODEL_MAX_STEPS { return .None }
                 let next_now = s.now_ns + MODEL_STEP_NS
-                let next_a = sync_at(s.a, next_now)
-                .Some(observe_state(s, next_a, next_now, s.step_idx + 1u64, 0u64, 0u64))
+                // Pure clock passage does not run `sync_at`, so `closed` stays unlatched until
+                // a bid or an explicit `Sync` latches it — exercising `now >= ends_at` directly.
+                .Some(observe_state(s, s.a, next_now, s.step_idx + 1u64, 0u64, 0u64))
             }
             .Sync => {
                 let next_a = sync_at(s.a, s.now_ns)
@@ -159,28 +175,24 @@ impl verify.Model<MState, MAct> for AuctionModel {
             }
             _ => {
                 let (who_raw, amt_raw) = bid_params(a)
-                let was_closed = is_closed(s.a, s.now_ns)
-                let res = match Bid.check(amt_raw) {
-                    .Some(b) => match BidderId.check(who_raw) {
-                        .Some(who) => {
-                            if m.variant is MVariant.AcceptAfterCloseBug {
-                                buggy_place_bid(s.a, who, b, cfg, s.now_ns)
-                            } else {
-                                place_bid_at(s.a, who, b, cfg, s.now_ns)
-                            }
-                        },
-                        .None => return .None,
-                    },
-                    .None => return .None,
+                let was_closed = oracle_closed(s.a, s.now_ns)
+                let b = Bid.check(amt_raw) ?? Bid(100u64)
+                let who = BidderId.check(who_raw) ?? BidderId(1u64)
+                let res = match m.variant {
+                    .AcceptAfterCloseBug => buggy_place_bid(s.a, who, b, cfg, s.now_ns),
+                    .CloseBoundaryGtBug => close_gt_place_bid(s.a, who, b, cfg, s.now_ns),
+                    _ => place_bid_at(s.a, who, b, cfg, s.now_ns),
                 }
-                let final_a = if m.variant is MVariant.WinnerFlipBug && s.winner_locked != 0u64 && is_closed(res.next, s.now_ns) && who_raw == 3u64 {
+                // Measure close violations on `res` before any WinnerFlipBug corruption.
+                let price_changed = res.next.high_bid != s.a.high_bid || res.next.bid_count != s.a.bid_count || res.next.high_bidder != s.a.high_bidder
+                let acc_after = if was_closed && (price_changed || res.outcome is .Accepted { .. }) { 1u64 } else { 0u64 }
+                let p_drops = if res.next.high_bid < s.a.high_bid { 1u64 } else { 0u64 }
+                let final_a = if m.variant is MVariant.WinnerFlipBug && s.winner_locked != 0u64 && oracle_closed(s.a, s.now_ns) && who_raw == 3u64 {
                     // Planted bug: award the lot to a different bidder after close.
                     Auction { high_bidder: (s.winner_locked % 3u64) + 1u64, ..res.next }
                 } else {
                     res.next
                 }
-                let acc_after = if was_closed && res.outcome is .Accepted { .. } { 1u64 } else { 0u64 }
-                let p_drops = if res.next.high_bid < s.a.high_bid { 1u64 } else { 0u64 }
                 .Some(observe_state(s, final_a, s.now_ns, s.step_idx, acc_after, p_drops))
             }
         }
@@ -196,13 +208,28 @@ impl verify.Model<MState, MAct> for AuctionModel {
         if s.price_drops > 0u64 {
             broken.push(verify.FailureId.invariant("price_monotonic", verify.FailureKind.Custom("price_dropped")))
         }
-        // Direct structural check on `winner` output as well.
-        if is_closed(s.a, s.now_ns) {
-            if s.a.bid_count == 0u64 && !(winner(s.a, s.now_ns) is Option.None) {
-                broken.push(verify.FailureId.invariant("at_most_one_winner", verify.FailureKind.Custom("phantom_winner")))
+        // Cross-check public `winner(...)` output against the direct oracle.
+        let closed_now = oracle_closed(s.a, s.now_ns)
+        let w = winner(s.a, s.now_ns)
+        if !closed_now {
+            if !(w is Option.None) {
+                broken.push(verify.FailureId.invariant("at_most_one_winner", verify.FailureKind.Custom("winner_while_open")))
             }
-            if s.a.bid_count > 0u64 && winner(s.a, s.now_ns) is Option.None {
-                broken.push(verify.FailureId.invariant("at_most_one_winner", verify.FailureKind.Custom("missing_winner")))
+        } else {
+            if s.a.bid_count == 0u64 || s.a.high_bidder == 0u64 {
+                if !(w is Option.None) {
+                    broken.push(verify.FailureId.invariant("at_most_one_winner", verify.FailureKind.Custom("phantom_winner")))
+                }
+            } else {
+                match w {
+                    .None => broken.push(verify.FailureId.invariant("at_most_one_winner", verify.FailureKind.Custom("missing_winner"))),
+                    .Some(id) => {
+                        let wid: u64 = id
+                        if wid != s.a.high_bidder {
+                            broken.push(verify.FailureId.invariant("at_most_one_winner", verify.FailureKind.Custom("winner_disagrees_with_leader")))
+                        }
+                    },
+                }
             }
         }
     }
@@ -214,13 +241,11 @@ impl verify.Named<MAct> for AuctionModel {
             .Advance => "advance",
             .Sync => "sync",
             .B1_100 => "b1_100",
-            .B2_110 => "b2_110",
-            .B1_120 => "b1_120",
-            .B3_130 => "b3_130",
-            .B2_140 => "b2_140",
-            .B3_150 => "b3_150",
-            .B1_160 => "b1_160",
-            .B3_170 => "b3_170",
+            .B2_125 => "b2_125",
+            .B1_150 => "b1_150",
+            .B3_175 => "b3_175",
+            .B2_200 => "b2_200",
+            .B3_225 => "b3_225",
         }
     }
 }
@@ -231,7 +256,8 @@ test "exhaustive model check proves no bid after close and at most one winner" {
     // Explicit `explore` + `.assert_proved()` contract (default max_states/max_depth = .None: unbounded).
     let space = verify.spec<AuctionModel, MState, MAct>(m).explore(.{ name: "auction_close_safety", deadlock: false })
     assert space.is_exhausted()
-    assert space.states_len() > 50u64
+    assert space.states_len() > 1_000u64
+    assert space.generated_edges() > 10_000u64
 
     // Also call `.assert_proved()` explicitly on the Proof verdict.
     verify.spec<AuctionModel, MState, MAct>(m)
@@ -239,24 +265,36 @@ test "exhaustive model check proves no bid after close and at most one winner" {
         .verdict
         .assert_proved()
 
-    // Non-vacuity: the explored state space really reaches closed auctions with a winner,
-    // anti-snipe-extended deadlines, and late-bid attempts that leave price unchanged.
+    // Non-vacuity: the explored state space really reaches:
+    //  - closed auctions with a single stable winner,
+    //  - anti-snipe-extended deadlines,
+    //  - exact 30s-remaining boundary states,
+    //  - exact deadline states with `closed` latch STILL FALSE (the case that catches `>` vs `>=`),
+    //  - and late-bid attempts that leave price and winner unchanged.
     let saw_closed_winner = false
     let saw_extended = false
+    let saw_exact_30s_remaining = false
+    let saw_unlatched_exact_deadline = false
     let saw_after_close_attempt_unchanged = false
     for i in 0u64..space.states_len() {
         match space.get_cloned(i) {
             .Some(s) => {
-                if s.a.closed && s.winner_locked != 0u64 && winner(s.a, s.now_ns) is Option.Some(_) {
+                if oracle_closed(s.a, s.now_ns) && s.winner_locked != 0u64 && winner(s.a, s.now_ns) is Option.Some(_) {
                     saw_closed_winner = true
                 }
-                if s.a.ends_at_ns > s.a.started_at_ns + model_cfg().duration_ns {
+                if s.a.ends_at_ns > s.a.started_at_ns + config_duration_ns(model_cfg()) {
                     saw_extended = true
                 }
-                if is_closed(s.a, s.now_ns) {
-                    match m.step(s, MAct.B3_170) {
+                if !s.a.closed && remaining_ns(s.a, s.now_ns) == WINDOW_NS {
+                    saw_exact_30s_remaining = true
+                }
+                if !s.a.closed && s.now_ns == s.a.ends_at_ns {
+                    saw_unlatched_exact_deadline = true
+                }
+                if oracle_closed(s.a, s.now_ns) {
+                    match m.step(s, MAct.B3_175) {
                         .Some(next_s) => {
-                            if next_s.accepted_after_close == 0u64 && next_s.a.high_bid == s.a.high_bid && next_s.a.bid_count == s.a.bid_count {
+                            if next_s.accepted_after_close == 0u64 && next_s.a.high_bid == s.a.high_bid && next_s.a.bid_count == s.a.bid_count && next_s.a.high_bidder == s.a.high_bidder {
                                 saw_after_close_attempt_unchanged = true
                             }
                         },
@@ -269,11 +307,15 @@ test "exhaustive model check proves no bid after close and at most one winner" {
     }
     assert saw_closed_winner
     assert saw_extended
+    assert saw_exact_30s_remaining
+    assert saw_unlatched_exact_deadline
     assert saw_after_close_attempt_unchanged
 }
 
-test "mutation gates: planted close-accept and double-winner bugs are caught by their exact invariants" {
+test "mutation gates: close-accept, strict-gt boundary, and winner-flip bugs break their exact invariants" {
     let bug_close = verify.spec<AuctionModel, MState, MAct>(AuctionModel { variant: MVariant.AcceptAfterCloseBug })
+        .try_explore(.{ name: "auction_close_safety", deadlock: false }).verdict
+    let bug_gt = verify.spec<AuctionModel, MState, MAct>(AuctionModel { variant: MVariant.CloseBoundaryGtBug })
         .try_explore(.{ name: "auction_close_safety", deadlock: false }).verdict
     let bug_win = verify.spec<AuctionModel, MState, MAct>(AuctionModel { variant: MVariant.WinnerFlipBug })
         .try_explore(.{ name: "auction_close_safety", deadlock: false }).verdict
@@ -282,6 +324,12 @@ test "mutation gates: planted close-accept and double-winner bugs are caught by 
         verify.breaks(
             "accept_bid_after_close",
             bug_close,
+            op: Option.Some("no_bid_after_close"),
+            kind: Option.Some(verify.FailureKind.Custom("accepted_after_close")),
+        ),
+        verify.breaks(
+            "strict_gt_close_boundary_accepts_bid_at_deadline",
+            bug_gt,
             op: Option.Some("no_bid_after_close"),
             kind: Option.Some(verify.FailureKind.Custom("accepted_after_close")),
         ),

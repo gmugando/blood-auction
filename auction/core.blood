@@ -1,55 +1,83 @@
 /// Pure auction domain logic: one item, refinement-typed bid values, minimum increment,
-/// countdown deadline, 30-second anti-snipe extension, and a single winner at close.
+/// countdown deadline, anti-snipe close top-up, and a single winner at close.
 /// Time is never read directly except through the injected `std.sys.Clock` effect;
 /// the `*_at` functions are pure transitions taking `now_ns` explicitly.
 namespace auction
 
-/// Anti-snipe window and extension length: 30 seconds in nanoseconds.
+/// Length of the final-window top-up: 30 seconds in nanoseconds.
 pub const EXTENSION_NS: u64 = 30_000_000_000
+/// Final window in which a bid tops the close deadline up to `now + EXTENSION_NS` (also 30s).
 pub const WINDOW_NS: u64 = 30_000_000_000
 
 /// The single item under auction.
 pub const ITEM_TITLE: str = "1968 Diver Chronograph"
 pub const ITEM_SUBTITLE: str = "Lot 1 · Stainless steel, tropical dial, archive papers"
 
-/// Positive bid amount: 0 is unrepresentable as a `Bid`.
-pub type Bid = u64 where self > 0
+/// A valid bid amount on the house ladder: at least the $100 minimum opening ask and an exact
+/// multiple of the $25 base step. Off-ladder values (0, 50, 124, ...) are unrepresentable as `Bid`.
+pub type Bid = u64 where self >= 100 && self % 25 == 0
 
-/// Positive minimum bid increment.
-pub type Increment = u64 where self > 0
+/// A valid bid increment: a positive multiple of the $25 house ladder step.
+pub type Increment = u64 where self >= 25 && self % 25 == 0
 
 /// Positive bidder identity (`0` is reserved inside `Auction` to mean "no bidder yet").
 pub type BidderId = u64 where self > 0
 
-/// Static auction configuration (does not change during an auction's life).
+/// Static auction configuration. Fields are `priv`: outside namespace `auction` (and never
+/// from another package) callers cannot build or struct-update a `Config` directly — they use
+/// `config_new`, which validates `opening` is on the `Bid` ladder and `duration_ns > 0`.
 @derive(Copy, std.Eq, std.Hash)
 pub struct Config {
-    pub opening: u64
-    pub increment: Increment
-    pub duration_ns: u64
+    priv opening: u64
+    priv increment: Increment
+    priv duration_ns: u64
 }
+
+/// Validated `Config` constructor: `opening` must be a valid ladder `Bid` (`>= 100`, multiple of
+/// `$25`, keeping `min_next_raw` on the same ladder as `Bid`) and `duration_ns` must be positive.
+pub fn config_new(opening: u64, increment: Increment, duration_ns: u64) -> Option<Config> {
+    if Bid.check(opening) is Option.None || duration_ns == 0u64 { return .None }
+    .Some(Config { opening, increment, duration_ns })
+}
+
+pub fn config_opening(cfg: Config) -> u64 { cfg.opening }
+pub fn config_increment(cfg: Config) -> Increment { cfg.increment }
+pub fn config_duration_ns(cfg: Config) -> u64 { cfg.duration_ns }
 
 pub fn default_config() -> Config {
-    Config { opening: 100, increment: Increment(25), duration_ns: 90_000_000_000 }
+    config_new(100u64, Increment(25u64), 90_000_000_000u64) ?? unreachable_default()
 }
 
-/// Mutable state of the auction. Plain `Copy` data so tests and model checkers can hash it.
+priv fn unreachable_default() -> Config {
+    Config { opening: 100u64, increment: Increment(25u64), duration_ns: 90_000_000_000u64 }
+}
+
+/// Auction state. Every field is `priv`: callers in other namespaces cannot construct it,
+/// struct-update it, or write fields; they read it via transitions (`open_at`, `place_bid_at`,
+/// `sync_at`) and plain field reads within package `auction` (or getters outside it).
 /// `high_bid == 0` and `high_bidder == 0` mean no accepted bid yet.
 @derive(Copy, std.Eq, std.Hash)
 pub struct Auction {
-    pub started_at_ns: u64
-    /// Scheduled closing deadline. Never decreases; an in-window bid pushes it out.
-    pub ends_at_ns: u64
+    priv started_at_ns: u64
+    /// Scheduled closing deadline. Never decreases; a bid inside the last 30s tops it up to now + 30s.
+    priv ends_at_ns: u64
     /// Latched closed flag: once true it never returns to false.
-    pub closed: bool
-    pub high_bid: u64
-    pub high_bidder: u64
-    pub bid_count: u64
+    priv closed: bool
+    priv high_bid: u64
+    priv high_bidder: u64
+    priv bid_count: u64
     /// Timestamp of the most recent accepted bid (`0` when `bid_count == 0`).
-    pub last_accept_ns: u64
+    priv last_accept_ns: u64
     /// Deadline that governed the most recent accepted bid (captured before any extension).
-    pub last_accept_deadline_ns: u64
+    priv last_accept_deadline_ns: u64
 }
+
+/// Read-only getters for consumers outside namespace `auction` (where field writes and
+/// struct literals are blocked by `priv`; cross-package callers can read only these getters).
+pub fn Auction.deadline_ns(a: Auction) -> u64 { a.ends_at_ns }
+pub fn Auction.high_price(a: Auction) -> u64 { a.high_bid }
+pub fn Auction.leader_raw(a: Auction) -> u64 { a.high_bidder }
+pub fn Auction.accepted_bids(a: Auction) -> u64 { a.bid_count }
 
 @derive(Copy, std.Eq)
 pub enum Reject {
@@ -74,7 +102,7 @@ pub struct BidResult {
 }
 
 pub fn is_closed(a: Auction, now_ns: u64) -> bool {
-    a.closed || now_ns >= a.ends_at_ns
+    a.closed || now_ns >= a.deadline_ns()
 }
 
 pub fn is_live(a: Auction, now_ns: u64) -> bool {
@@ -82,23 +110,24 @@ pub fn is_live(a: Auction, now_ns: u64) -> bool {
 }
 
 pub fn remaining_ns(a: Auction, now_ns: u64) -> u64 {
-    if now_ns >= a.ends_at_ns { 0u64 } else { a.ends_at_ns - now_ns }
+    let end = a.deadline_ns()
+    if now_ns >= end { 0u64 } else { end - now_ns }
 }
 
 /// Minimum raw amount a new bid must meet: `opening` before any bid, else `high + increment`.
 /// Returns `.None` only on `u64` overflow of the minimum itself.
 pub fn min_next_raw(a: Auction, cfg: Config) -> Option<u64> {
-    let inc: u64 = cfg.increment
+    let inc: u64 = config_increment(cfg)
     if a.high_bid == 0u64 {
-        .Some(cfg.opening)
+        .Some(config_opening(cfg))
     } else {
         try { .Some(a.high_bid.checked_add(inc)?) } catch { std.Overflow => .None }
     }
 }
 
 /// Opens a fresh live auction starting at `now_ns`.
-pub fn open_at(cfg: Config, now_ns: u64) -> Auction requires cfg.duration_ns > 0 {
-    let end_ns = now_ns.saturating_add(cfg.duration_ns)
+pub fn open_at(cfg: Config, now_ns: u64) -> Auction requires config_duration_ns(cfg) > 0 {
+    let end_ns = now_ns.saturating_add(config_duration_ns(cfg))
     Auction {
         started_at_ns: now_ns,
         ends_at_ns: end_ns,
@@ -111,7 +140,7 @@ pub fn open_at(cfg: Config, now_ns: u64) -> Auction requires cfg.duration_ns > 0
     }
 }
 
-/// Latches `closed` once the clock reaches the deadline. Never unlatches.
+/// Latches `closed` once the clock reaches the deadline (`now_ns >= ends_at_ns`). Never unlatches.
 pub fn sync_at(a: Auction, now_ns: u64) -> Auction {
     if !a.closed && now_ns >= a.ends_at_ns {
         Auction { closed: true, ..a }
@@ -120,7 +149,8 @@ pub fn sync_at(a: Auction, now_ns: u64) -> Auction {
     }
 }
 
-/// At most one winner: `.Some` iff closed and at least one bid was accepted, else `.None`.
+/// At most one winner: `.Some` iff closed (`closed` latched or `now_ns >= ends_at_ns`) and at
+/// least one bid was accepted, else `.None`.
 pub fn winner(a: Auction, now_ns: u64) -> Option<BidderId> {
     if is_closed(a, now_ns) && a.high_bidder > 0u64 {
         match BidderId.check(a.high_bidder) {
@@ -135,7 +165,15 @@ pub fn winner(a: Auction, now_ns: u64) -> Option<BidderId> {
 /// Pure bid transition at explicit time `now_ns` taking a refinement-typed `Bid`.
 /// Accepts only while live (`!closed && now_ns < ends_at_ns`), when the bidder does not already
 /// lead, and with amount meeting `opening` (no bids yet) or `high + increment`.
-/// On acceptance inside the final 30s window, moves close out to at least `now_ns + 30s`.
+///
+/// Anti-snipe rule (close top-up, NOT `+30s` addition):
+/// A winning bid placed with `remaining_ns <= 30s` tops the deadline up to `max(ends_at, now + 30s)`
+/// so that at least 30s remain from the moment of the bid. Consequences:
+///   - With `< 30s` left (`0 < remaining_ns < 30s`), the deadline moves to `now + 30s` (`extended = true`).
+///   - With exactly `30s` left (`remaining_ns == 30s`), `now + 30s` already equals the current
+///     deadline, so the deadline does NOT move and `extended` is `false`.
+///   - With `> 30s` left, the deadline also does not move (`extended = false`).
+/// The deadline never moves past `now + 30s` and never moves backward.
 pub fn place_bid_at(a: Auction, bidder: BidderId, amount: Bid, cfg: Config, now_ns: u64) -> BidResult {
     let who: u64 = bidder
     let amt: u64 = amount
@@ -146,7 +184,7 @@ pub fn place_bid_at(a: Auction, bidder: BidderId, amount: Bid, cfg: Config, now_
         return BidResult { next: a, outcome: .Rejected(.AlreadyLeading) }
     }
     if a.high_bid == 0u64 {
-        if amt < cfg.opening {
+        if amt < config_opening(cfg) {
             return BidResult { next: a, outcome: .Rejected(.BelowOpening) }
         }
     } else {
@@ -178,7 +216,9 @@ pub fn place_bid_at(a: Auction, bidder: BidderId, amount: Bid, cfg: Config, now_
     BidResult { next, outcome: .Accepted { amount: amt, extended, ends_at_ns: next_ends } }
 }
 
-/// Convenience wrapper for raw `u64` callers: validates `raw_amount` into `Bid` first.
+/// Convenience wrapper for raw `u64` callers: validates `raw_amount` into `Bid` (must be on the
+/// `>= 100`, `$25`-step ladder) and `bidder_raw` into `BidderId` first, returning `.InvalidAmount`
+/// without state change when either fails refinement.
 pub fn try_bid_at(a: Auction, bidder_raw: u64, raw_amount: u64, cfg: Config, now_ns: u64) -> BidResult {
     if bidder_raw == 0u64 {
         return BidResult { next: a, outcome: .Rejected(.InvalidAmount) }

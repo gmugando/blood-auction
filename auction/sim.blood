@@ -13,7 +13,8 @@ pub fn bot_bidder(slot: u64) -> BidderId requires slot < 3 {
     BidderId(2u64 + slot)
 }
 
-/// Maximum valuation each simulated bidder is willing to pay.
+/// Maximum valuation each simulated bidder is willing to pay. Deliberately never rendered in
+/// the UI (showing caps lets the human game the bots); exposed for policy tests.
 pub fn bot_limit(slot: u64) -> u64 {
     match slot {
         0 => 425u64,
@@ -42,7 +43,8 @@ pub fn rand_next(x: u64) -> u64 {
 
 /// Pure bot decision: returns `.Some(raw_amount)` if bot `slot` wants to bid at `now_ns`.
 /// Bots never bid past their valuation, never outbid themselves, never bid when not live,
-/// and get more aggressive inside the 30s extension window (and frantic in the last 5s).
+/// and get more aggressive inside the 30s final window (and frantic in the last 5s).
+/// Every offer returned is on the `Bid` ladder (multiple of $25, `>= opening >= 100`).
 pub fn sim_offer(slot: u64, a: Auction, cfg: Config, now_ns: u64, roll: u64) -> Option<u64> {
     if slot >= BOT_SLOTS { return .None }
     if !is_live(a, now_ns) { return .None }

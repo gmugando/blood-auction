@@ -4,15 +4,17 @@
 namespace auction
 
 struct State {
-    model: Model
-    surface: ui.web.Surface<Msg>
+    model: auction.ui.Model
+    surface: ui.web.Surface<auction.ui.Msg>
+    started: bool
 }
 
 @export("open_surface")
 pub fn open_surface(width: f32, height: f32, reduced: bool) -> u64 {
     std.hot.box_new<State>(State {
-        model: init_model(0u64)
-        surface: ui.web.Surface.open<Msg>(width, height, reduced)
+        model: auction.ui.init_model(0u64)
+        surface: ui.web.Surface.open<auction.ui.Msg>(width, height, reduced)
+        started: false
     })
 }
 
@@ -28,16 +30,10 @@ pub fn step_surface(
     let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0u32 }
     defer { std.hot.box_put<State>(handle, move s) }
     s.model.now_ns = now_ns
-    let h = s.surface.step_with(mut s.model, now_ns, kind, mods, a, b, draw, on)
-    if !s.model.bootstrapped {
-        let bits = nudge_key_bits()
-        h = s.surface.step_with(
-            mut s.model, now_ns,
-            ui.engine.EV_A11Y_ACTION, ui.engine.A11Y_ACT_PRESS,
-            bits.to_u32().to_i32(), (bits >> 32u64).to_u32().to_i32(),
-            draw, on,
-        )
-    }
+    let (h, next_started) = auction.ui.step_ui_frame(
+        mut s.surface, mut s.model, now_ns, kind, mods, a, b, s.started,
+    )
+    s.started = next_started
     ui.web.write_header(h, mut header)
 }
 
@@ -48,7 +44,7 @@ pub fn edit_surface(
     let .Some(s) = std.hot.try_box_take<State>(handle) else { return false }
     defer { std.hot.box_put<State>(handle, move s) }
     s.model.now_ns = time_ns
-    s.surface.edit_with(mut s.model, id, time_ns, basis, command, anchor, caret, data, draw, on)
+    s.surface.edit_with(mut s.model, id, time_ns, basis, command, anchor, caret, data, auction.ui.draw, auction.ui.on)
 }
 
 // Reborrow `out` as `out[0u64..len]` so its scope ends before `defer` restores `s`.

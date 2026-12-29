@@ -1,14 +1,19 @@
-// Captures docs/screenshot.png from a running server (default http://127.0.0.1:8080/)
-// using real headless Chrome/Edge with WebGPU enabled.
-// Usage: node scripts/screenshot.mjs [url] [outPath]
+// Captures docs/screenshot.png from a self-contained ephemeral local server using real
+// headless Chrome/Edge with WebGPU enabled (no pre-running server or fixed port required).
+// Usage: node scripts/screenshot.mjs [outPath] [url]
+//   outPath defaults to docs/screenshot.png
+//   url (optional) overrides the built-in ephemeral server URL
 import { spawn } from 'node:child_process'
 import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises'
 import { existsSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, dirname, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { createStaticServer } from './serve.mjs'
 
-const url = process.argv[2] || 'http://127.0.0.1:8080/'
-const outPath = resolve(process.argv[3] || 'docs/screenshot.png')
+const repoRoot = resolve(fileURLToPath(new URL('..', import.meta.url)))
+const outPath = resolve(process.argv[2] || join(repoRoot, 'docs', 'screenshot.png'))
+const explicitUrl = process.argv[3] || null
 
 const candidates = [
   process.env.CHROME_PATH,
@@ -22,6 +27,14 @@ if (!chrome) throw new Error('Chrome or Edge not found (set CHROME_PATH)')
 
 const sleep = ms => new Promise(r => setTimeout(r, ms))
 
+let server = null
+let url = explicitUrl
+if (!url) {
+  server = createStaticServer()
+  await new Promise(r => server.listen(0, '127.0.0.1', r))
+  url = `http://127.0.0.1:${server.address().port}/`
+}
+
 const userDataDir = await mkdtemp(join(tmpdir(), 'blood-auction-shot-'))
 const proc = spawn(chrome, [
   '--headless=new',
@@ -29,9 +42,10 @@ const proc = spawn(chrome, [
   `--user-data-dir=${userDataDir}`,
   '--no-first-run',
   '--no-default-browser-check',
+  '--disable-extensions',
   '--enable-unsafe-webgpu',
   '--hide-scrollbars',
-  '--window-size=1120,1120',
+  '--window-size=1120,1200',
   'about:blank',
 ], { stdio: ['ignore', 'pipe', 'pipe'] })
 
@@ -69,25 +83,38 @@ try {
   const { targetId } = await send('Target.createTarget', { url: 'about:blank' })
   sessionId = (await send('Target.attachToTarget', { targetId, flatten: true })).sessionId
   await send('Page.enable')
-  await send('Emulation.setDeviceMetricsOverride', { width: 1120, height: 1100, deviceScaleFactor: 1.5, mobile: false })
+  await send('Emulation.setDeviceMetricsOverride', { width: 1120, height: 1180, deviceScaleFactor: 1.5, mobile: false })
   await send('Page.navigate', { url })
 
+  let booted = false
   for (let i = 0; i < 100; i++) {
     await sleep(200)
     const r = await send('Runtime.evaluate', {
       expression: `document.getElementById('status')?.textContent || ''`,
       returnByValue: true,
     })
-    if (String(r.result?.value || '').startsWith('Blood / Wasm')) break
+    if (String(r.result?.value || '').startsWith('Blood / Wasm')) { booted = true; break }
   }
-  // Let simulated bidders place a couple of bids and the countdown tick so the shot looks live.
-  await sleep(3500)
-  const shot = await send('Page.captureScreenshot', { format: 'png', captureBeyondViewport: true })
+  if (!booted) throw new Error('Timed out waiting for Blood / Wasm boot')
+
+  // Place one user bid so the shot shows a live contest, then let bots compete briefly.
+  await send('Runtime.evaluate', {
+    expression: `(() => {
+      const b = [...document.querySelectorAll('#access button, #access-overlay button')]
+        .find(x => (x.getAttribute('aria-label') || '').startsWith('Bid $'))
+      if (b) b.click()
+      return true
+    })()`,
+    returnByValue: true,
+  })
+  await sleep(4200)
+  const shot = await send('Page.captureScreenshot', { format: 'png', captureBeyondViewport: false })
   await mkdir(dirname(outPath), { recursive: true })
   await writeFile(outPath, Buffer.from(shot.data, 'base64'))
   console.log(`Wrote ${outPath}`)
 } finally {
   try { if (ws) ws.close() } catch {}
   try { proc.kill() } catch {}
+  if (server) await new Promise(r => server.close(r))
   await rm(userDataDir, { recursive: true, force: true }).catch(() => {})
 }

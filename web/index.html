@@ -27,7 +27,7 @@
 <main>
   <header><strong id="status" role="status">Opening Red Auction…</strong><span id="stats"></span></header>
   <h1>Live auction in Blood · `ui.web` + `verify`</h1>
-  <p>One item, three simulated bidders, $25 minimum increment, and a 30-second anti-snipe extension for bids inside the final 30 seconds. Bid buttons disappear at close; late bids are rejected by the core.</p>
+  <p>One item, three simulated bidders (Bot Ada, Bot Grace, Bot Alan), $25 minimum increment, and anti-snipe close top-up: a bid with under 30s left tops close up to 30s from that bid (at exactly 30s left, close stays put). Bid buttons disappear at close; late bids are rejected by the core.</p>
   <div id="surface" data-height="820" role="group" aria-label="Red Auction live lot">
     <canvas id="back" aria-hidden="true"></canvas>
     <canvas id="labels" aria-hidden="true"></canvas>

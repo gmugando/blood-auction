@@ -137,6 +137,7 @@ async function main() {
     const labels0 = await evalJs(`[...document.querySelectorAll('#access button, #access-overlay button')].map(b => b.getAttribute('aria-label'))`)
     const bidBtns0 = labels0.filter(Boolean).filter(s => s.startsWith('Bid $'))
     if (bidBtns0.length === 0) throw new Error('No Bid $ button rendered initially: ' + JSON.stringify(labels0))
+    if (labels0.some(s => s === 'Nudge bots')) throw new Error('Unexpected Nudge bots button present')
     console.log(`PASS: live bid controls present: ${JSON.stringify(labels0)}`)
 
     // Click primary bid button through real DOM click handler.

@@ -1,5 +1,5 @@
 # Dot-source this file to configure PATH / BLOOD_CC / LIB / INCLUDE for Blood native builds and tests
-# on this Windows machine:
+# on Windows (searches standard LLVM, Visual Studio 2022 / BuildTools, and Windows SDK install roots):
 #   . "$PSScriptRoot\dev-env.ps1"   (from scripts/*.ps1)
 #   . .\scripts\dev-env.ps1         (from repo root)
 

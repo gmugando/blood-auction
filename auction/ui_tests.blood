@@ -1,21 +1,22 @@
-/// Hostless tests of the `ui` + `ui.web.Surface` layer driving `Model` through real widget events,
-/// `cmds.after` timer wakeups, and injected frame clock — no browser or GPU required.
-namespace auction
+/// Tests of `auction.ui` update and `ui.web.Surface` layer: message-carried bid amounts (TOCTOU
+/// safety), direct `Msg.Start` bootstrap (no nudge button or fake press), timer close, restart,
+/// hidden bot valuations, and viewport-responsive meter bar width.
+namespace auction.ui_tests
 
-priv fn press_key(mut surf: ui.web.Surface<Msg>, mut m: Model, bits: u64, now_ns: u64) -> Model {
+priv fn press_key(mut surf: ui.web.Surface<auction.ui.Msg>, mut m: auction.ui.Model, bits: u64, now_ns: u64) -> auction.ui.Model {
     m.now_ns = now_ns
     let _ = surf.step_with(
         mut m, now_ns,
         ui.engine.EV_A11Y_ACTION, ui.engine.A11Y_ACT_PRESS,
         bits.to_u32().to_i32(), (bits >> 32u64).to_u32().to_i32(),
-        draw, on,
+        auction.ui.draw, auction.ui.on,
     )
     m
 }
 
-priv fn frame_step(mut surf: ui.web.Surface<Msg>, mut m: Model, now_ns: u64) -> Model {
+priv fn frame_step(mut surf: ui.web.Surface<auction.ui.Msg>, mut m: auction.ui.Model, now_ns: u64) -> auction.ui.Model {
     m.now_ns = now_ns
-    let _ = surf.step_with(mut m, now_ns, 0u32, 0u32, 0, 0, draw, on)
+    let _ = surf.step_with(mut m, now_ns, 0u32, 0u32, 0, 0, auction.ui.draw, auction.ui.on)
     m
 }
 
@@ -27,53 +28,120 @@ priv fn zero_node() -> ui.engine.A11yNode {
     }
 }
 
+priv fn bid1_key() -> u64 { ui.key("root").child("card").child("actions").child("bid1").bits }
+priv fn bid2_key() -> u64 { ui.key("root").child("card").child("actions").child("bid2").bits }
+priv fn restart_key() -> u64 { ui.key("root").child("footer_bar").child("restart").bits }
+
+test "ui update: Msg.Start arms one timer chain, bid amounts come from the message, bot names match" {
+    let m = auction.ui.init_model(0u64)
+    let c1 = auction.ui.on(mut m, auction.ui.Msg.Start, ui.Cmds.new<auction.ui.Msg>())
+    assert m.timer_armed
+    assert c1.len() == 1u64
+
+    // Idempotent: a second Start does not double-arm the timer loop.
+    let c2 = auction.ui.on(mut m, auction.ui.Msg.Start, ui.Cmds.new<auction.ui.Msg>())
+    assert m.timer_armed
+    assert c2.is_empty()
+
+    // Fresh `+2 steps` message carrying the drawn $150 amount bids $150 (no recomputation).
+    m.now_ns = 10_000_000u64
+    let _ = auction.ui.on(mut m, auction.ui.Msg.BidUserPlus2 { amount: 150u64 }, ui.Cmds.new<auction.ui.Msg>())
+    assert m.auction.high_bid == 150u64
+    assert m.auction.high_bidder == auction.ui.USER_BIDDER_RAW
+    assert m.last_event == 1u64
+    assert m.last_amount == 150u64
+
+    // Now Bot Ada bids $175 directly in core -> next minimum becomes $200.
+    m.now_ns = 20_000_000u64
+    m.auction = auction.place_bid_at(m.auction, auction.BidderId(2u64), auction.Bid(175u64), m.cfg, m.now_ns).next
+    assert m.auction.high_bid == 175u64
+
+    // Stale "Bid $100" message: core rejects with BelowIncrement and does NOT charge $200.
+    m.now_ns = 30_000_000u64
+    let _ = auction.ui.on(mut m, auction.ui.Msg.BidUser { amount: 100u64 }, ui.Cmds.new<auction.ui.Msg>())
+    assert m.last_event == 2u64
+    assert m.auction.high_bid == 175u64
+    assert m.auction.high_bidder == 2u64
+    assert m.auction.bid_count == 2u64
+
+    // A message carrying the CURRENT minimum ($200) is accepted by core.
+    let _ = auction.ui.on(mut m, auction.ui.Msg.BidUser { amount: 200u64 }, ui.Cmds.new<auction.ui.Msg>())
+    assert m.last_event == 1u64
+    assert m.auction.high_bid == 200u64
+    assert m.auction.high_bidder == auction.ui.USER_BIDDER_RAW
+
+    // Off-ladder raw amount (124 is not a multiple of $25) is rejected as InvalidAmount.
+    let _ = auction.ui.on(mut m, auction.ui.Msg.BidUser { amount: 124u64 }, ui.Cmds.new<auction.ui.Msg>())
+    assert m.last_event == 5u64
+    assert m.auction.high_bid == 200u64
+
+    assert auction.bidder_label(2u64) == "Bot Ada"
+    assert auction.bidder_label(3u64) == "Bot Grace"
+    assert auction.bidder_label(4u64) == "Bot Alan"
+}
+
 @tag("host")
-test "ui surface: bidding, timers, anti-snipe window, close (timer stops, no bid UI), and restart" {
-    let surf = ui.web.Surface.open<Msg>(920.0, 860.0, true)
+test "ui surface: direct Start arms timer, stale $100 click after bot $175 is rejected, no cap/nudge leak" {
+    let surf = ui.web.Surface.open<auction.ui.Msg>(920.0, 860.0, true)
     surf.win.prefer(.Instant)
-    let m = init_model(0u64)
+    let m = auction.ui.init_model(0u64)
 
-    // Initial frame renders the live auction; timer bootstrap happens via `nudge` (as in `frame.blood`).
-    m.now_ns = 0u64
-    let h0 = surf.step_with(mut m, 0u64, 0u32, 0u32, 0, 0, draw, on)
+    // Bootstrap through the production helper (`step_ui_frame`): no nudge button, no fake press.
+    let (h0, started) = auction.ui.step_ui_frame(mut surf, mut m, 0u64, 0u32, 0u32, 0, 0, false)
+    assert started
     assert h0.quads > 0u32
-    assert !m.bootstrapped
+    assert m.timer_armed
     assert m.auction.high_bid == 0u64
-    assert m.auction.bid_count == 0u64
 
-    let nudge_bits = nudge_key_bits()
-    m = press_key(mut surf, mut m, nudge_bits, 0u64)
-    assert m.bootstrapped
-    assert m.timer_armed
-    assert is_live(m.auction, m.now_ns)
+    // Drawn text names real bots, hides their max valuations, and has no "Nudge bots" button.
+    let tbuf: [u8; 32768] = [0u8; 32768]
+    let tn0 = surf.copy_text(mut tbuf)
+    let ts0 = std.text.from_utf8_slice(tbuf[0u64..tn0.to_u64()]) ?? ""
+    assert ts0.contains("Bot Ada")
+    assert ts0.contains("Bot Grace")
+    assert ts0.contains("Bot Alan")
+    assert !ts0.contains("Max willing")
+    assert !ts0.contains("Nudge")
 
-    // Advance one timer tick (200ms); timer reschedules itself while live.
-    m = frame_step(mut surf, mut m, 200_000_000u64)
-    assert m.timer_armed
+    let nodes: [ui.engine.A11yNode; 64] = [zero_node(); 64]
+    let names: [u8; 16384] = [0u8; 16384]
+    let n0 = surf.copy_controls(mut nodes)
+    let _ = surf.copy_names(mut names)
+    let found_bid100 = false
+    let found_nudge = false
+    for i in 0u64..n0.to_u64() {
+        let lo = nodes[i].label_at.to_u64()
+        let hi = lo + nodes[i].label_len.to_u64()
+        let s = std.text.from_utf8_slice(names[lo..hi]) ?? ""
+        if s == "Bid $100" { found_bid100 = true }
+        if s == "Nudge bots" { found_nudge = true }
+    }
+    assert found_bid100
+    assert !found_nudge
 
-    // Press primary "Bid $..." button -> user places opening bid through effectful core (`FrameClock`).
-    let bid1_bits = ui.key("root").child("card").child("actions").child("bid1").bits
-    m = press_key(mut surf, mut m, bid1_bits, 400_000_000u64)
-    assert m.auction.high_bid == m.cfg.opening
-    assert m.auction.high_bidder == USER_BIDDER_RAW
-    assert m.last_amount == m.cfg.opening
+    // Render the opening buttons (`Bid $100`, `+2 steps ($150)`), then BEFORE redrawing simulate
+    // Bot Ada placing a $175 bid (so current minimum is now $200). This is the exact TOCTOU race:
+    // the on-screen control still holds the message drawn when price was $100.
+    let _ = frame_step(mut surf, mut m, 10_000_000u64)
+    m.now_ns = 1_000_000_000u64
+    m.auction = auction.place_bid_at(m.auction, auction.BidderId(2u64), auction.Bid(175u64), m.cfg, m.now_ns).next
+    assert m.auction.high_bid == 175u64
 
-    // Press "+2 steps" button: user is already leading, so core rejects with AlreadyLeading.
-    let bid2_bits = ui.key("root").child("card").child("actions").child("bid2").bits
-    m = press_key(mut surf, mut m, bid2_bits, 500_000_000u64)
-    assert m.auction.high_bid == m.cfg.opening
+    // Click the stale "Bid $100" control: must reject `BelowIncrement`, NOT bid $200.
+    m = press_key(mut surf, mut m, bid1_key(), 1_050_000_000u64)
+    assert m.last_event == 2u64
+    assert m.auction.high_bid == 175u64
+    assert m.auction.high_bidder == 2u64
     assert m.auction.bid_count == 1u64
 
-    // Restart resets to a fresh live lot at the injected clock time and keeps timer armed.
-    let restart_bits = ui.key("root").child("footer_bar").child("restart").bits
-    m = press_key(mut surf, mut m, restart_bits, 1_000_000_000u64)
+    // Restart cleanly via the Restart lot button and verify timers stay armed.
+    m = press_key(mut surf, mut m, restart_key(), 2_000_000_000u64)
     assert m.auction.started_at_ns == m.now_ns
     assert m.auction.bid_count == 0u64
-    assert is_live(m.auction, m.now_ns)
     assert m.timer_armed
+    assert auction.is_live(m.auction, m.now_ns)
 
-    // Drive frames forward past the initial deadline; anti-snipe extensions and bot bids
-    // keep moving close while active, then the auction closes and the timer chain stops.
+    // Drive forward to close; timer stops and no bid buttons remain rendered.
     let t = m.now_ns
     let guard = 0u64
     while !m.auction.closed && guard < 2000u64 {
@@ -82,78 +150,68 @@ test "ui surface: bidding, timers, anti-snipe window, close (timer stops, no bid
         guard = guard + 1u64
     }
     assert m.auction.closed
-    assert is_closed(m.auction, m.now_ns)
     assert !m.timer_armed
 
     let closed_high = m.auction.high_bid
     let closed_count = m.auction.bid_count
     let closed_bidder = m.auction.high_bidder
-
-    // Pressing the old key of `bid1` after close does nothing: button is not rendered and core rejects late bids.
-    m = press_key(mut surf, mut m, bid1_bits, m.now_ns + 5_000_000_000u64)
+    m = press_key(mut surf, mut m, bid1_key(), m.now_ns + 5_000_000_000u64)
     assert m.auction.high_bid == closed_high
     assert m.auction.bid_count == closed_count
     assert m.auction.high_bidder == closed_bidder
     assert m.auction.closed
-}
 
-@tag("host")
-test "ui surface controls and text expose bid buttons before close and none after close" {
-    let surf = ui.web.Surface.open<Msg>(920.0, 860.0, true)
-    surf.win.prefer(.Instant)
-    let m = init_model(0u64)
-    m = frame_step(mut surf, mut m, 0u64) // commit initial layout first (same as `frame.step_surface`)
-    m = press_key(mut surf, mut m, nudge_key_bits(), 0u64)
-    assert m.timer_armed
-
-    let nodes: [ui.engine.A11yNode; 64] = [zero_node(); 64]
-    let names: [u8; 16384] = [0u8; 16384]
-
-    let n0 = surf.copy_controls(mut nodes)
-    let nb0 = surf.copy_names(mut names)
-    assert n0 > 0u32 && nb0 > 0u32
-    let has_bid_label_0 = false
-    for i in 0u64..n0.to_u64() {
-        let lo = nodes[i].label_at.to_u64()
-        let hi = lo + nodes[i].label_len.to_u64()
-        let s = std.text.from_utf8_slice(names[lo..hi]) ?? ""
-        if s.starts_with("Bid $") { has_bid_label_0 = true }
-    }
-    assert has_bid_label_0
-
-    // User bids once so there is a winner, then step forward until closed.
-    let bid1_bits = ui.key("root").child("card").child("actions").child("bid1").bits
-    m = press_key(mut surf, mut m, bid1_bits, 10_000_000u64)
-    assert m.auction.bid_count > 0u64
-
-    let t = m.now_ns
-    let guard = 0u64
-    while !m.auction.closed && guard < 2000u64 {
-        t = t + 1_000_000_000u64
-        m = frame_step(mut surf, mut m, t)
-        guard = guard + 1u64
-    }
-    assert m.auction.closed
-    assert is_closed(m.auction, m.now_ns)
-
-    // One more frame so `draw` renders the closed tree with latched `closed = true`.
+    // One plain frame so `draw` renders the closed tree, then verify text + controls.
     m = frame_step(mut surf, mut m, m.now_ns + 10_000_000u64)
-
     let n1 = surf.copy_controls(mut nodes)
     let _ = surf.copy_names(mut names)
-    let has_bid_label_1 = false
+    let has_bid_btn_closed = false
     for i in 0u64..n1.to_u64() {
         let lo = nodes[i].label_at.to_u64()
         let hi = lo + nodes[i].label_len.to_u64()
         let s = std.text.from_utf8_slice(names[lo..hi]) ?? ""
-        if s.starts_with("Bid $") { has_bid_label_1 = true }
+        if s.starts_with("Bid $") { has_bid_btn_closed = true }
     }
-    assert !has_bid_label_1
+    assert !has_bid_btn_closed
 
-    // Drawn text includes CLOSED badge and winner announcement.
-    let tbuf: [u8; 32768] = [0u8; 32768]
-    let tn = surf.copy_text(mut tbuf)
-    let tstr = std.text.from_utf8_slice(tbuf[0u64..tn.to_u64()]) ?? ""
-    assert tstr.contains("CLOSED")
-    assert tstr.contains("Winner:")
+    let tn1 = surf.copy_text(mut tbuf)
+    let ts1 = std.text.from_utf8_slice(tbuf[0u64..tn1.to_u64()]) ?? ""
+    assert ts1.contains("CLOSED")
+    assert ts1.contains("Bots bid automatically")
+}
+
+priv fn meter_widths(vp_w: f32, view_now_ns: u64) -> (f32, f32) {
+    // Draws on the very first frame with `m.now_ns = view_now_ns` (deadline fixed at 90s by
+    // `init_model(0)`), with no timers armed, so `draw` runs once and lays out `meter_track`
+    // and `meter_fill` at that exact remaining time.
+    let s = ui.web.Surface.open<auction.ui.Msg>(vp_w, 900.0, true)
+    s.win.prefer(.Instant)
+    let m = auction.ui.init_model(0u64)
+    m.now_ns = view_now_ns
+    let _ = s.step_with(mut m, view_now_ns, 0u32, 0u32, 0, 0, auction.ui.draw, auction.ui.on)
+    let zero = ui.Rect { x: 0.0, y: 0.0, w: -1.0, h: 0.0 }
+    let track = s.win.rect_of(ui.key("root").child("card").child("meter_track")) ?? zero
+    let fill = s.win.rect_of(ui.key("root").child("card").child("meter_track").child("meter_fill")) ?? zero
+    (track.w, fill.w)
+}
+
+@tag("host")
+test "ui surface: countdown meter bar adapts to narrow and wide viewports" {
+    // 15s remaining out of the 30s window (frac = 0.5) on a narrow 360px viewport.
+    let (tw_n, fw_n) = meter_widths(360.0, 75_000_000_000u64)
+    assert tw_n > 100.0 && tw_n < 360.0
+    let d_n = if fw_n > tw_n * 0.5 { fw_n - tw_n * 0.5 } else { tw_n * 0.5 - fw_n }
+    assert d_n < 1.0
+
+    // Same fraction on a wide 1200px viewport: fill is half of THAT track, not 390px (780*0.5).
+    let (tw_w, fw_w) = meter_widths(1200.0, 75_000_000_000u64)
+    assert tw_w > 600.0
+    let d_w = if fw_w > tw_w * 0.5 { fw_w - tw_w * 0.5 } else { tw_w * 0.5 - fw_w }
+    assert d_w < 1.0
+    assert tw_w > tw_n * 2.0
+
+    // Outside the 30s window: fill spans 100% of each track.
+    let (tw_full_n, fw_full_n) = meter_widths(360.0, 0u64)
+    let d_full = if fw_full_n > tw_full_n { fw_full_n - tw_full_n } else { tw_full_n - fw_full_n }
+    assert tw_full_n > 100.0 && tw_full_n < 360.0 && d_full < 1.0
 }

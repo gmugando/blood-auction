@@ -1,117 +1,148 @@
-/// Unit tests for refinement types, auction rules (increment, countdown, 30s extension, close,
-/// single winner) and clock-as-effect injection (`std.sys.Clock.Test`, `Clock.Fixed`, `FrameClock`).
-namespace auction
+/// Unit tests for refinement types, auction rules (increment, countdown, anti-snipe close top-up,
+/// close, single winner) and clock-as-effect injection (`std.sys.Clock.Test`, `FrameClock`).
+/// Lives in namespace `auction.core_tests` (outside `auction`) to prove domain state cannot be
+/// constructed or struct-updated by callers: all values come from validated constructors.
+namespace auction.core_tests
 
-test "refinement types reject non-positive bids, increments and bidder ids" {
-    assert Bid.check(0u64) is Option.None
-    assert Bid.check(1u64) is Option.Some(_)
-    assert Increment.check(0u64) is Option.None
-    assert Increment.check(1u64) is Option.Some(_)
-    assert BidderId.check(0u64) is Option.None
-    assert BidderId.check(1u64) is Option.Some(_)
+test "refinement types reject off-ladder bids, non-ladder increments, zero ids, and invalid configs" {
+    assert auction.Bid.check(0u64) is Option.None
+    assert auction.Bid.check(50u64) is Option.None
+    assert auction.Bid.check(99u64) is Option.None
+    assert auction.Bid.check(124u64) is Option.None
+    assert auction.Bid.check(100u64) is Option.Some(_)
+    assert auction.Bid.check(125u64) is Option.Some(_)
+    assert auction.Bid.check(150u64) is Option.Some(_)
 
-    // Raw `0` can never be wrapped into `Bid`; `try_bid_at` rejects it cleanly as `InvalidAmount`.
-    let cfg = default_config()
-    let a0 = open_at(cfg, 0u64)
-    let r_zero = try_bid_at(a0, 1u64, 0u64, cfg, 1u64)
+    assert auction.Increment.check(0u64) is Option.None
+    assert auction.Increment.check(24u64) is Option.None
+    assert auction.Increment.check(30u64) is Option.None
+    assert auction.Increment.check(25u64) is Option.Some(_)
+    assert auction.Increment.check(50u64) is Option.Some(_)
+
+    assert auction.BidderId.check(0u64) is Option.None
+    assert auction.BidderId.check(1u64) is Option.Some(_)
+
+    // `Config` is built only through the validated `config_new` constructor.
+    assert auction.config_new(0u64, auction.Increment(25u64), 90_000_000_000u64) is Option.None
+    assert auction.config_new(120u64, auction.Increment(25u64), 90_000_000_000u64) is Option.None
+    assert auction.config_new(100u64, auction.Increment(25u64), 0u64) is Option.None
+    match auction.config_new(150u64, auction.Increment(50u64), 45_000_000_000u64) {
+        .Some(c) => {
+            assert auction.config_opening(c) == 150u64
+            let inc: u64 = auction.config_increment(c)
+            assert inc == 50u64
+            assert auction.config_duration_ns(c) == 45_000_000_000u64
+        },
+        .None => assert false,
+    }
+
+    let cfg = auction.default_config()
+    let a0 = auction.open_at(cfg, 0u64)
+    let r_zero = auction.try_bid_at(a0, 1u64, 0u64, cfg, 1u64)
     assert r_zero.outcome is .Rejected(.InvalidAmount)
     assert r_zero.next == a0
-    let r_who = try_bid_at(a0, 0u64, 100u64, cfg, 1u64)
+    let r_off_ladder = auction.try_bid_at(a0, 1u64, 124u64, cfg, 1u64)
+    assert r_off_ladder.outcome is .Rejected(.InvalidAmount)
+    assert r_off_ladder.next == a0
+    let r_who = auction.try_bid_at(a0, 0u64, 100u64, cfg, 1u64)
     assert r_who.outcome is .Rejected(.InvalidAmount)
     assert r_who.next == a0
 
-    // Refined constructor `Bid(v)` is only reachable for values satisfying `self > 0`.
-    let b: Bid = Bid(150u64)
+    let b: auction.Bid = auction.Bid(150u64)
     let amt: u64 = b
     assert amt == 150u64
 }
 
 test "minimum opening ask, minimum increment and already-leading rule" {
-    let cfg = Config { opening: 100u64, increment: Increment(25u64), duration_ns: 90_000_000_000u64 }
-    let a0 = open_at(cfg, 0u64)
+    let cfg = auction.config_new(150u64, auction.Increment(25u64), 90_000_000_000u64) ?? auction.default_config()
+    let a0 = auction.open_at(cfg, 0u64)
     assert a0.ends_at_ns == 90_000_000_000u64
-    assert min_next_raw(a0, cfg) is Option.Some(_)
-    assert (min_next_raw(a0, cfg) ?? 0u64) == 100u64
+    assert (auction.min_next_raw(a0, cfg) ?? 0u64) == 150u64
 
-    let who1 = BidderId(1u64)
-    let who2 = BidderId(2u64)
-    let r99 = place_bid_at(a0, who1, Bid(99u64), cfg, 1_000_000_000u64)
-    assert r99.outcome is .Rejected(.BelowOpening)
-    assert r99.next == a0
+    let who1 = auction.BidderId(1u64)
+    let who2 = auction.BidderId(2u64)
 
-    let r100 = place_bid_at(a0, who1, Bid(100u64), cfg, 2_000_000_000u64)
-    assert r100.outcome is .Accepted { amount: 100u64, extended: false, ends_at_ns: 90_000_000_000u64 }
-    assert r100.next.high_bid == 100u64
-    assert r100.next.high_bidder == 1u64
-    assert r100.next.bid_count == 1u64
-    assert (min_next_raw(r100.next, cfg) ?? 0u64) == 125u64
+    // Valid ladder `Bid(125)` below this lot's `opening` of 150 -> `BelowOpening` (core rule,
+    // distinct from the refinement which only enforces >= 100 and $25 steps).
+    let r125_open = auction.place_bid_at(a0, who1, auction.Bid(125u64), cfg, 1_000_000_000u64)
+    assert r125_open.outcome is .Rejected(.BelowOpening)
+    assert r125_open.next == a0
+
+    let r150 = auction.place_bid_at(a0, who1, auction.Bid(150u64), cfg, 2_000_000_000u64)
+    assert r150.outcome is .Accepted { amount: 150u64, extended: false, ends_at_ns: 90_000_000_000u64 }
+    assert r150.next.high_bid == 150u64
+    assert r150.next.high_bidder == 1u64
+    assert r150.next.bid_count == 1u64
+    assert (auction.min_next_raw(r150.next, cfg) ?? 0u64) == 175u64
 
     // Leading bidder cannot bid against themselves.
-    let r_self = place_bid_at(r100.next, who1, Bid(500u64), cfg, 3_000_000_000u64)
+    let r_self = auction.place_bid_at(r150.next, who1, auction.Bid(500u64), cfg, 3_000_000_000u64)
     assert r_self.outcome is .Rejected(.AlreadyLeading)
-    assert r_self.next == r100.next
+    assert r_self.next == r150.next
 
-    // One dollar short of minimum increment.
-    let r124 = place_bid_at(r100.next, who2, Bid(124u64), cfg, 4_000_000_000u64)
-    assert r124.outcome is .Rejected(.BelowIncrement)
-    assert r124.next == r100.next
+    // Valid ladder `Bid(150)` below minimum next `175` -> `BelowIncrement`.
+    let r_low = auction.place_bid_at(r150.next, who2, auction.Bid(150u64), cfg, 4_000_000_000u64)
+    assert r_low.outcome is .Rejected(.BelowIncrement)
+    assert r_low.next == r150.next
 
-    let r125 = place_bid_at(r100.next, who2, Bid(125u64), cfg, 5_000_000_000u64)
-    assert r125.outcome is .Accepted { amount: 125u64, extended: false, .. }
-    assert r125.next.high_bid == 125u64 && r125.next.high_bidder == 2u64
+    let r175 = auction.place_bid_at(r150.next, who2, auction.Bid(175u64), cfg, 5_000_000_000u64)
+    assert r175.outcome is .Accepted { amount: 175u64, extended: false, .. }
+    assert r175.next.high_bid == 175u64 && r175.next.high_bidder == 2u64
 }
 
-test "30-second anti-snipe extension applies only inside final 30 seconds" {
-    let cfg = Config { opening: 100u64, increment: Increment(25u64), duration_ns: 90_000_000_000u64 }
-    let a0 = open_at(cfg, 0u64)
-    let b1 = place_bid_at(a0, BidderId(1u64), Bid(100u64), cfg, 10_000_000_000u64)
+test "anti-snipe close top-up (not addition) at, inside, and outside final 30 seconds" {
+    let cfg = auction.default_config()
+    let a0 = auction.open_at(cfg, 0u64)
+    let b1 = auction.place_bid_at(a0, auction.BidderId(1u64), auction.Bid(100u64), cfg, 10_000_000_000u64)
     assert b1.outcome is .Accepted { extended: false, .. }
     assert b1.next.ends_at_ns == 90_000_000_000u64
 
-    // Outside the window (31s left -> 60s - 59s boundary): 59s remaining is outside.
-    let b_out = place_bid_at(b1.next, BidderId(2u64), Bid(125u64), cfg, 31_000_000_000u64)
+    // Outside window: 59s remaining -> close unchanged.
+    let b_out = auction.place_bid_at(b1.next, auction.BidderId(2u64), auction.Bid(125u64), cfg, 31_000_000_000u64)
     assert b_out.outcome is .Accepted { extended: false, .. }
     assert b_out.next.ends_at_ns == 90_000_000_000u64
 
-    // Exactly 30s remaining: already 30s from now, deadline need not move.
-    let b_edge = place_bid_at(b_out.next, BidderId(1u64), Bid(150u64), cfg, 60_000_000_000u64)
+    // Boundary: exactly 30s remaining -> deadline is ALREADY now + 30s, so it does not move.
+    let b_edge = auction.place_bid_at(b_out.next, auction.BidderId(1u64), auction.Bid(150u64), cfg, 60_000_000_000u64)
     assert b_edge.outcome is .Accepted { extended: false, ends_at_ns: 90_000_000_000u64, .. }
 
-    // 1ms inside the final 30s window: close moves to now + 30s.
+    // 1ms inside the window -> close is topped up to now + 30s.
     let t_in = 60_000_000_001u64
-    let b_in = place_bid_at(b_edge.next, BidderId(2u64), Bid(175u64), cfg, t_in)
+    let b_in = auction.place_bid_at(b_edge.next, auction.BidderId(2u64), auction.Bid(175u64), cfg, t_in)
     assert b_in.outcome is .Accepted { extended: true, ends_at_ns: 90_000_000_001u64, .. }
-    assert b_in.next.ends_at_ns - t_in == WINDOW_NS
+    assert b_in.next.ends_at_ns - t_in == auction.WINDOW_NS
 
-    // Repeated bids inside window keep pushing close out to now + 30s (never beyond now+30s).
+    // Top-up never ADDS 30s to the old deadline: at t=61s the old deadline 90.000000001s is
+    // replaced by 61s + 30s = 91s (NOT 90s + 30s = 120s, and NOT old_end + 30s).
     let t_next = 61_000_000_000u64
-    let b_next = place_bid_at(b_in.next, BidderId(3u64), Bid(200u64), cfg, t_next)
+    let b_next = auction.place_bid_at(b_in.next, auction.BidderId(3u64), auction.Bid(200u64), cfg, t_next)
     assert b_next.outcome is .Accepted { extended: true, ends_at_ns: 91_000_000_000u64, .. }
-    assert b_next.next.ends_at_ns == t_next + EXTENSION_NS
+    assert b_next.next.ends_at_ns == t_next + auction.EXTENSION_NS
 }
 
 test "bids at and after the deadline are rejected and closed state latches" {
-    let cfg = Config { opening: 50u64, increment: Increment(5u64), duration_ns: 30_000_000_000u64 }
-    let a0 = open_at(cfg, 100u64)
-    assert is_live(a0, 100u64 + cfg.duration_ns - 1u64)
-    assert !is_live(a0, 100u64 + cfg.duration_ns)
+    let cfg = auction.config_new(100u64, auction.Increment(25u64), 30_000_000_000u64) ?? auction.default_config()
+    let a0 = auction.open_at(cfg, 100u64)
+    assert auction.is_live(a0, 100u64 + auction.config_duration_ns(cfg) - 1u64)
+    assert !auction.is_live(a0, 100u64 + auction.config_duration_ns(cfg))
 
     // No bids: at close there is no winner.
-    let empty_closed = sync_at(a0, 100u64 + cfg.duration_ns)
+    let empty_closed = auction.sync_at(a0, 100u64 + auction.config_duration_ns(cfg))
     assert empty_closed.closed
-    assert winner(empty_closed, 100u64 + cfg.duration_ns) is Option.None
+    assert auction.winner(empty_closed, 100u64 + auction.config_duration_ns(cfg)) is Option.None
 
-    // One bid at t=1s, then try bidding at exact deadline and later.
-    let b1 = place_bid_at(a0, BidderId(2u64), Bid(60u64), cfg, 1_000_000_001u64).next
+    // One bid at t=1s, then try bidding at exact deadline (without pre-latching `closed`) and later.
+    let b1 = auction.place_bid_at(a0, auction.BidderId(2u64), auction.Bid(100u64), cfg, 1_000_000_001u64).next
     let deadline = b1.ends_at_ns
-    let at_close = place_bid_at(b1, BidderId(1u64), Bid(500u64), cfg, deadline)
+    assert !b1.closed
+    let at_close = auction.place_bid_at(b1, auction.BidderId(1u64), auction.Bid(500u64), cfg, deadline)
     assert at_close.outcome is .Rejected(.AfterClose)
     assert at_close.next.closed
-    assert at_close.next.high_bid == 60u64 && at_close.next.high_bidder == 2u64
+    assert at_close.next.high_bid == 100u64 && at_close.next.high_bidder == 2u64
     assert at_close.next.bid_count == 1u64
 
     // Winner is well-defined and unique at close; late bids never change it.
-    let w = winner(at_close.next, deadline)
+    let w = auction.winner(at_close.next, deadline)
     assert w is Option.Some(_)
     match w {
         .Some(id) => { let raw: u64 = id; assert raw == 2u64 },
@@ -120,18 +151,18 @@ test "bids at and after the deadline are rejected and closed state latches" {
 
     for k in 1u64..10u64 {
         let t_late = deadline + k * 1_000_000_000u64
-        let late = place_bid_at(at_close.next, BidderId(k % 3u64 + 1u64), Bid(1000u64 + k), cfg, t_late)
+        let late = auction.place_bid_at(at_close.next, auction.BidderId(k % 3u64 + 1u64), auction.Bid(1000u64 + 25u64 * k), cfg, t_late)
         assert late.outcome is .Rejected(.AfterClose)
-        assert late.next.high_bid == 60u64
+        assert late.next.high_bid == 100u64
         assert late.next.bid_count == 1u64
         assert late.next.closed
-        let synced = sync_at(late.next, t_late + 10u64)
+        let synced = auction.sync_at(late.next, t_late + 10u64)
         assert synced.closed
-        assert winner(synced, t_late) is Option.Some(_)
+        assert auction.winner(synced, t_late) is Option.Some(_)
     }
 
     // Latched `closed` flag holds even if a caller supplies an earlier timestamp afterwards.
-    let earlier = place_bid_at(at_close.next, BidderId(1u64), Bid(999u64), cfg, 500u64)
+    let earlier = auction.place_bid_at(at_close.next, auction.BidderId(1u64), auction.Bid(1000u64), cfg, 500u64)
     assert earlier.outcome is .Rejected(.AfterClose)
     assert earlier.next == at_close.next
 }
@@ -139,46 +170,46 @@ test "bids at and after the deadline are rejected and closed state latches" {
 @tag("host")
 test "clock effect injection: std.sys.Clock.Test drives effectful core API" {
     let out = provide { std.sys.Clock.Test } {
-        let cfg = Config { opening: 100u64, increment: Increment(25u64), duration_ns: 90_000_000_000u64 }
-        let a0 = open_at(cfg, std.sys.Clock.now())
+        let cfg = auction.default_config()
+        let a0 = auction.open_at(cfg, std.sys.Clock.now())
         assert std.sys.Clock.now() == 0u64
 
-        let r1 = place_bid(a0, BidderId(1u64), 100u64, cfg)
+        let r1 = auction.place_bid(a0, auction.BidderId(1u64), 100u64, cfg)
         assert r1.outcome is .Accepted { amount: 100u64, extended: false, .. }
 
         // Advance test clock to 65s -> 25s left, inside 30s window.
         std.sys.Clock.Test.advance(std.time.nanos(65_000_000_000u64))
         assert std.sys.Clock.now() == 65_000_000_000u64
-        let r2 = place_bid(r1.next, BidderId(2u64), 125u64, cfg)
+        let r2 = auction.place_bid(r1.next, auction.BidderId(2u64), 125u64, cfg)
         assert r2.outcome is .Accepted { amount: 125u64, extended: true, ends_at_ns: 95_000_000_000u64 }
 
         // Effectful sleep advances the test clock without real waiting; winner only after close.
-        assert winner_now(r2.next) is Option.None
+        assert auction.winner_now(r2.next) is Option.None
         std.sys.Clock.sleep(std.time.nanos(29_999_999_999u64))
-        assert tick(r2.next).closed == false
+        assert auction.tick(r2.next).closed == false
         std.sys.Clock.sleep(std.time.nanos(1u64))
-        let closed_a = tick(r2.next)
+        let closed_a = auction.tick(r2.next)
         assert closed_a.closed
-        match winner_now(closed_a) {
+        match auction.winner_now(closed_a) {
             .Some(w) => { let wid: u64 = w; assert wid == 2u64 },
             .None => assert false,
         }
-        let late = place_bid(closed_a, BidderId(1u64), 1000u64, cfg)
+        let late = auction.place_bid(closed_a, auction.BidderId(1u64), 1000u64, cfg)
         assert late.outcome is .Rejected(.AfterClose)
 
-        // Non-positive raw amount also rejected via effectful wrapper.
-        assert place_bid(closed_a, BidderId(1u64), 0u64, cfg).outcome is .Rejected(.InvalidAmount)
+        // Raw off-ladder amount is rejected via effectful wrapper as InvalidAmount.
+        assert auction.place_bid(closed_a, auction.BidderId(1u64), 1001u64, cfg).outcome is .Rejected(.InvalidAmount)
+        assert auction.place_bid(closed_a, auction.BidderId(1u64), 0u64, cfg).outcome is .Rejected(.InvalidAmount)
         42u64
     }
     assert out == 42u64
 
-    // Stateless fixed clock and custom `FrameClock` layer both satisfy `std.sys.Clock`.
     let fixed_now = provide { std.sys.Clock.Fixed } { std.sys.Clock.now() }
     assert fixed_now == 0u64
 
-    let frame_res = provide { FrameClock(61_000_000_000u64) } {
-        let cfg = default_config()
-        place_bid_now(open_at(cfg, 0u64), BidderId(3u64), Bid(120u64), cfg)
+    let frame_res = provide { auction.FrameClock(61_000_000_000u64) } {
+        let cfg = auction.default_config()
+        auction.place_bid_now(auction.open_at(cfg, 0u64), auction.BidderId(3u64), auction.Bid(125u64), cfg)
     }
     assert frame_res.next.last_accept_ns == 61_000_000_000u64
     assert frame_res.next.ends_at_ns == 91_000_000_000u64
