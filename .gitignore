@@ -1,0 +1,5 @@
+.blood/
+.cache/
+*.log
+*.tmp
+Thumbs.db

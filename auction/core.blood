@@ -1,0 +1,226 @@
+/// Pure auction domain logic: one item, refinement-typed bid values, minimum increment,
+/// countdown deadline, 30-second anti-snipe extension, and a single winner at close.
+/// Time is never read directly except through the injected `std.sys.Clock` effect;
+/// the `*_at` functions are pure transitions taking `now_ns` explicitly.
+namespace auction
+
+/// Anti-snipe window and extension length: 30 seconds in nanoseconds.
+pub const EXTENSION_NS: u64 = 30_000_000_000
+pub const WINDOW_NS: u64 = 30_000_000_000
+
+/// The single item under auction.
+pub const ITEM_TITLE: str = "1968 Diver Chronograph"
+pub const ITEM_SUBTITLE: str = "Lot 1 · Stainless steel, tropical dial, archive papers"
+
+/// Positive bid amount: 0 is unrepresentable as a `Bid`.
+pub type Bid = u64 where self > 0
+
+/// Positive minimum bid increment.
+pub type Increment = u64 where self > 0
+
+/// Positive bidder identity (`0` is reserved inside `Auction` to mean "no bidder yet").
+pub type BidderId = u64 where self > 0
+
+/// Static auction configuration (does not change during an auction's life).
+@derive(Copy, std.Eq, std.Hash)
+pub struct Config {
+    pub opening: u64
+    pub increment: Increment
+    pub duration_ns: u64
+}
+
+pub fn default_config() -> Config {
+    Config { opening: 100, increment: Increment(25), duration_ns: 90_000_000_000 }
+}
+
+/// Mutable state of the auction. Plain `Copy` data so tests and model checkers can hash it.
+/// `high_bid == 0` and `high_bidder == 0` mean no accepted bid yet.
+@derive(Copy, std.Eq, std.Hash)
+pub struct Auction {
+    pub started_at_ns: u64
+    /// Scheduled closing deadline. Never decreases; an in-window bid pushes it out.
+    pub ends_at_ns: u64
+    /// Latched closed flag: once true it never returns to false.
+    pub closed: bool
+    pub high_bid: u64
+    pub high_bidder: u64
+    pub bid_count: u64
+    /// Timestamp of the most recent accepted bid (`0` when `bid_count == 0`).
+    pub last_accept_ns: u64
+    /// Deadline that governed the most recent accepted bid (captured before any extension).
+    pub last_accept_deadline_ns: u64
+}
+
+@derive(Copy, std.Eq)
+pub enum Reject {
+    AfterClose
+    BelowOpening
+    BelowIncrement
+    AlreadyLeading
+    InvalidAmount
+    Overflow
+}
+
+@derive(Copy, std.Eq)
+pub enum BidOutcome {
+    Accepted { amount: u64, extended: bool, ends_at_ns: u64 }
+    Rejected(Reject)
+}
+
+@derive(std.Eq)
+pub struct BidResult {
+    pub next: Auction
+    pub outcome: BidOutcome
+}
+
+pub fn is_closed(a: Auction, now_ns: u64) -> bool {
+    a.closed || now_ns >= a.ends_at_ns
+}
+
+pub fn is_live(a: Auction, now_ns: u64) -> bool {
+    !is_closed(a, now_ns)
+}
+
+pub fn remaining_ns(a: Auction, now_ns: u64) -> u64 {
+    if now_ns >= a.ends_at_ns { 0u64 } else { a.ends_at_ns - now_ns }
+}
+
+/// Minimum raw amount a new bid must meet: `opening` before any bid, else `high + increment`.
+/// Returns `.None` only on `u64` overflow of the minimum itself.
+pub fn min_next_raw(a: Auction, cfg: Config) -> Option<u64> {
+    let inc: u64 = cfg.increment
+    if a.high_bid == 0u64 {
+        .Some(cfg.opening)
+    } else {
+        try { .Some(a.high_bid.checked_add(inc)?) } catch { std.Overflow => .None }
+    }
+}
+
+/// Opens a fresh live auction starting at `now_ns`.
+pub fn open_at(cfg: Config, now_ns: u64) -> Auction requires cfg.duration_ns > 0 {
+    let end_ns = now_ns.saturating_add(cfg.duration_ns)
+    Auction {
+        started_at_ns: now_ns,
+        ends_at_ns: end_ns,
+        closed: false,
+        high_bid: 0,
+        high_bidder: 0,
+        bid_count: 0,
+        last_accept_ns: 0,
+        last_accept_deadline_ns: end_ns,
+    }
+}
+
+/// Latches `closed` once the clock reaches the deadline. Never unlatches.
+pub fn sync_at(a: Auction, now_ns: u64) -> Auction {
+    if !a.closed && now_ns >= a.ends_at_ns {
+        Auction { closed: true, ..a }
+    } else {
+        a
+    }
+}
+
+/// At most one winner: `.Some` iff closed and at least one bid was accepted, else `.None`.
+pub fn winner(a: Auction, now_ns: u64) -> Option<BidderId> {
+    if is_closed(a, now_ns) && a.high_bidder > 0u64 {
+        match BidderId.check(a.high_bidder) {
+            .Some(id) => .Some(id),
+            .None => .None,
+        }
+    } else {
+        .None
+    }
+}
+
+/// Pure bid transition at explicit time `now_ns` taking a refinement-typed `Bid`.
+/// Accepts only while live (`!closed && now_ns < ends_at_ns`), when the bidder does not already
+/// lead, and with amount meeting `opening` (no bids yet) or `high + increment`.
+/// On acceptance inside the final 30s window, moves close out to at least `now_ns + 30s`.
+pub fn place_bid_at(a: Auction, bidder: BidderId, amount: Bid, cfg: Config, now_ns: u64) -> BidResult {
+    let who: u64 = bidder
+    let amt: u64 = amount
+    if is_closed(a, now_ns) {
+        return BidResult { next: sync_at(a, now_ns), outcome: .Rejected(.AfterClose) }
+    }
+    if a.high_bidder != 0u64 && a.high_bidder == who {
+        return BidResult { next: a, outcome: .Rejected(.AlreadyLeading) }
+    }
+    if a.high_bid == 0u64 {
+        if amt < cfg.opening {
+            return BidResult { next: a, outcome: .Rejected(.BelowOpening) }
+        }
+    } else {
+        let floor: Option<u64> = min_next_raw(a, cfg)
+        match floor {
+            .None => return BidResult { next: a, outcome: .Rejected(.Overflow) },
+            .Some(m) => {
+                if amt < m {
+                    return BidResult { next: a, outcome: .Rejected(.BelowIncrement) }
+                }
+            }
+        }
+    }
+    let before_rem = remaining_ns(a, now_ns)
+    let in_window = before_rem <= WINDOW_NS
+    let ext_end = now_ns.saturating_add(EXTENSION_NS)
+    let next_ends = if in_window && ext_end > a.ends_at_ns { ext_end } else { a.ends_at_ns }
+    let extended = next_ends > a.ends_at_ns
+    let next = Auction {
+        started_at_ns: a.started_at_ns,
+        ends_at_ns: next_ends,
+        closed: false,
+        high_bid: amt,
+        high_bidder: who,
+        bid_count: a.bid_count + 1,
+        last_accept_ns: now_ns,
+        last_accept_deadline_ns: a.ends_at_ns,
+    }
+    BidResult { next, outcome: .Accepted { amount: amt, extended, ends_at_ns: next_ends } }
+}
+
+/// Convenience wrapper for raw `u64` callers: validates `raw_amount` into `Bid` first.
+pub fn try_bid_at(a: Auction, bidder_raw: u64, raw_amount: u64, cfg: Config, now_ns: u64) -> BidResult {
+    if bidder_raw == 0u64 {
+        return BidResult { next: a, outcome: .Rejected(.InvalidAmount) }
+    }
+    match Bid.check(raw_amount) {
+        .Some(b) => match BidderId.check(bidder_raw) {
+            .Some(who) => place_bid_at(a, who, b, cfg, now_ns),
+            .None => BidResult { next: a, outcome: .Rejected(.InvalidAmount) },
+        },
+        .None => BidResult { next: a, outcome: .Rejected(.InvalidAmount) },
+    }
+}
+
+/// Effectful bid entry point: reads the injected `std.sys.Clock` and checks raw value into `Bid`.
+pub fn place_bid(a: Auction, bidder: BidderId, raw_amount: u64, cfg: Config) -> BidResult needs { std.sys.Clock } {
+    let who: u64 = bidder
+    try_bid_at(a, who, raw_amount, cfg, std.sys.Clock.now())
+}
+
+/// Effectful bid entry point for an already refined `Bid` value.
+pub fn place_bid_now(a: Auction, bidder: BidderId, amount: Bid, cfg: Config) -> BidResult needs { std.sys.Clock } {
+    let now_ns = std.sys.Clock.now()
+    place_bid_at(a, bidder, amount, cfg, now_ns)
+}
+
+/// Effectful tick: latches close against the injected `std.sys.Clock`.
+pub fn tick(a: Auction) -> Auction needs { std.sys.Clock } {
+    let now_ns = std.sys.Clock.now()
+    sync_at(a, now_ns)
+}
+
+/// Effectful winner query against the injected `std.sys.Clock`.
+pub fn winner_now(a: Auction) -> Option<BidderId> needs { std.sys.Clock } {
+    let now_ns = std.sys.Clock.now()
+    winner(a, now_ns)
+}
+
+/// Clock layer pinned to an explicit timestamp (e.g. the host `now_ns` of a `ui.web` frame).
+/// Lets browser `on` handlers run effectful core functions with zero Wasm imports.
+pub layer FrameClock(at_ns: u64): std.sys.Clock {
+    fn now() -> u64 { at_ns }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: at_ns.to_i64() } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0i64 }
+    fn sleep(_d: std.time.Duration) { () }
+}

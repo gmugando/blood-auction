@@ -1,0 +1,404 @@
+/// `ui` view and update layer for the live auction.
+/// Holds no auction rules of its own: every bid, close, and timer-driven close goes through
+/// `auction.core` functions inside `provide { FrameClock(m.now_ns) }` using `std.sys.Clock`.
+namespace auction
+
+/// Human user is bidder 1; simulated bidders are 2..4.
+pub const USER_BIDDER_RAW: u64 = 1
+
+/// Messages routed by `ui` (all `Copy` so `Surface` needs no extra allocations for messages).
+@derive(Copy, std.Eq)
+pub enum Msg {
+    BidUser
+    BidUserPlus2
+    Nudge
+    Tick
+    Restart
+}
+
+/// UI model. `now_ns` is supplied by the host on every `step_surface` frame and injected into
+/// `std.sys.Clock` via `FrameClock` inside `on`.
+@derive(Copy)
+pub struct Model {
+    pub cfg: Config
+    pub auction: Auction
+    pub now_ns: u64
+    pub rng: u64
+    pub timer_armed: bool
+    pub bootstrapped: bool
+    pub last_bot_ns: u64
+    /// 0 = none, 1 = bid accepted, 2 = below minimum, 3 = after close, 4 = already leading, 5 = invalid
+    pub last_event: u64
+    pub last_actor: u64
+    pub last_amount: u64
+    pub last_extended: bool
+    /// Winning bidder raw id cached from `winner_now` in `update` (0 while live or with no bids).
+    pub winner_id: u64
+}
+
+pub fn init_model(now_ns: u64) -> Model {
+    let cfg = default_config()
+    Model {
+        cfg,
+        auction: open_at(cfg, now_ns),
+        now_ns,
+        rng: 0x6A09E667F3BCC909u64 ^ now_ns.wrapping_add(0x2545F4914F6CDD1Du64),
+        timer_armed: false,
+        bootstrapped: false,
+        last_bot_ns: 0,
+        last_event: 0,
+        last_actor: 0,
+        last_amount: 0,
+        last_extended: false,
+        winner_id: 0,
+    }
+}
+
+/// Key of the always-rendered "Nudge bots" button (inside root/footer_bar), used once by
+/// `step_surface` to start the self-sustaining `cmds.after` timer loop.
+pub fn nudge_key_bits() -> u64 {
+    ui.key("root").child("footer_bar").child("nudge").bits
+}
+
+priv fn note_reject(m: Model, r: Reject) -> Model {
+    let ev: u64 = match r {
+        .BelowOpening => 2u64,
+        .BelowIncrement => 2u64,
+        .AfterClose => 3u64,
+        .AlreadyLeading => 4u64,
+        .InvalidAmount => 5u64,
+        .Overflow => 5u64,
+    }
+    Model { last_event: ev, last_amount: 0, last_extended: false, ..m }
+}
+
+priv fn note_outcome(m: Model, who: u64, res: BidResult) -> Model {
+    match res.outcome {
+        .Accepted { amount, extended, .. } => {
+            Model {
+                auction: res.next,
+                last_event: 1u64,
+                last_actor: who,
+                last_amount: amount,
+                last_extended: extended,
+                ..m
+            }
+        }
+        .Rejected(r) => {
+            let n = note_reject(m, r)
+            Model { auction: res.next, last_actor: who, ..n }
+        }
+    }
+}
+
+/// Simulated bidders take a turn if time has advanced enough (or forced on user nudge).
+priv fn run_bots(m: Model, now_ns: u64, force: bool) -> Model needs { std.sys.Clock } {
+    let acc = m
+    if !is_live(acc.auction, now_ns) { return acc }
+    let elapsed = now_ns.saturating_sub(acc.last_bot_ns)
+    if !force && elapsed < 450_000_000u64 { return acc }
+    acc.rng = rand_next(acc.rng ^ now_ns ^ (now_ns >> 13u64))
+    let start_slot = acc.rng % BOT_SLOTS
+    let i = 0u64
+    while i < BOT_SLOTS {
+        let slot = (start_slot + i) % BOT_SLOTS
+        acc.rng = rand_next(acc.rng)
+        let roll = acc.rng % 1_000_000u64
+        match sim_offer(slot, acc.auction, acc.cfg, now_ns, roll) {
+            .Some(raw_amt) => match Bid.check(raw_amt) {
+                .Some(b) => {
+                    let who = bot_bidder(slot)
+                    let res = place_bid_now(acc.auction, who, b, acc.cfg)
+                    let next_acc = note_outcome(acc, bot_bidder_id(slot), res)
+                    next_acc.last_bot_ns = now_ns
+                    return next_acc
+                }
+                .None => ()
+            },
+            .None => ()
+        }
+        i = i + 1u64
+    }
+    acc.last_bot_ns = now_ns
+    acc
+}
+
+priv fn user_bid(m: Model, extra_steps: u64) -> Model needs { std.sys.Clock } {
+    let acc = m
+    acc.auction = tick(acc.auction)
+    match min_next_raw(acc.auction, acc.cfg) {
+        .None => note_reject(acc, .Overflow),
+        .Some(base) => {
+            let inc: u64 = acc.cfg.increment
+            let extra = extra_steps.saturating_mul(inc)
+            let want = base.saturating_add(extra)
+            match BidderId.check(USER_BIDDER_RAW) {
+                .Some(who) => {
+                    let res = place_bid(acc.auction, who, want, acc.cfg)
+                    note_outcome(acc, USER_BIDDER_RAW, res)
+                }
+                .None => note_reject(acc, .InvalidAmount),
+            }
+        }
+    }
+}
+
+/// Effectful message handler: every clock read inside goes through `std.sys.Clock`.
+pub fn update(mut m: Model, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> needs { std.sys.Clock } {
+    let now_ns = std.sys.Clock.now()
+    m.now_ns = now_ns
+    match move msg {
+        .Tick => {
+            m.timer_armed = false
+            m.auction = tick(m.auction)
+            m = run_bots(m, now_ns, false)
+            if is_live(m.auction, now_ns) {
+                cmds.after(std.time.millis(200), Msg.Tick)
+                m.timer_armed = true
+            }
+        }
+        .Nudge => {
+            m.auction = tick(m.auction)
+            m = run_bots(m, now_ns, true)
+            if !m.timer_armed && is_live(m.auction, now_ns) {
+                cmds.after(std.time.millis(200), Msg.Tick)
+                m.timer_armed = true
+            }
+        }
+        .BidUser => { m = user_bid(m, 0u64) }
+        .BidUserPlus2 => { m = user_bid(m, 2u64) }
+        .Restart => {
+            m.auction = open_at(m.cfg, now_ns)
+            m.rng = rand_next(m.rng ^ now_ns)
+            m.last_bot_ns = now_ns
+            m.last_event = 0u64
+            m.last_actor = 0u64
+            m.last_amount = 0u64
+            m.last_extended = false
+            if !m.timer_armed {
+                cmds.after(std.time.millis(200), Msg.Tick)
+                m.timer_armed = true
+            }
+        }
+    }
+    m.winner_id = match winner_now(m.auction) {
+        .Some(id) => { let w: u64 = id; w },
+        .None => 0u64,
+    }
+    cmds
+}
+
+/// `ui` update entry point: injects the frame clock (`FrameClock`) into `std.sys.Clock`.
+pub fn on(mut m: Model, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    m.bootstrapped = true
+    provide { FrameClock(m.now_ns) } {
+        update(mut m, move msg, move cmds)
+    }
+}
+
+// ---------- Styling helpers ----------
+
+priv fn c_bg() -> ui.Color { ui.Color.from_rgb(0x101318u32, 1.0) }
+priv fn c_card() -> ui.Color { ui.Color.from_rgb(0x191E26u32, 1.0) }
+priv fn c_panel() -> ui.Color { ui.Color.from_rgb(0x222934u32, 1.0) }
+priv fn c_line() -> ui.Color { ui.Color.from_rgb(0x323B4Au32, 1.0) }
+priv fn c_text() -> ui.Color { ui.Color.from_rgb(0xEEF2F7u32, 1.0) }
+priv fn c_muted() -> ui.Color { ui.Color.from_rgb(0x9AA6B8u32, 1.0) }
+priv fn c_red() -> ui.Color { ui.Color.from_rgb(0xD93B4Cu32, 1.0) }
+priv fn c_red_dark() -> ui.Color { ui.Color.from_rgb(0x5A1E26u32, 1.0) }
+priv fn c_green() -> ui.Color { ui.Color.from_rgb(0x3ECF8Eu32, 1.0) }
+priv fn c_amber() -> ui.Color { ui.Color.from_rgb(0xF2B84Bu32, 1.0) }
+
+priv fn st_text(pt: f32, face: u8, color: ui.Color) -> ui.Style {
+    ui.Style.plain().with_font(ui.Font.sized(pt, face)).with_color(color)
+}
+
+priv fn pad_style(bg: ui.Color, pad: f32) -> ui.Style {
+    ui.Style.plain().with_bg(bg).with_radius(12.0).with_pad_all(pad).with_border(1.0, c_line())
+}
+
+/// Formats remaining nanoseconds as `M:SS.t` (or `SS.t` under a minute).
+pub fn fmt_countdown(rem_ns: u64) -> str {
+    let tenths = (rem_ns / 100_000_000u64) % 10u64
+    let total_secs = rem_ns / 1_000_000_000u64
+    let secs = total_secs % 60u64
+    let mins = total_secs / 60u64
+    if mins > 0u64 {
+        if secs < 10u64 {
+            "${mins}:0${secs}.${tenths}"
+        } else {
+            "${mins}:${secs}.${tenths}"
+        }
+    } else {
+        "${secs}.${tenths}s"
+    }
+}
+
+priv fn banner_text(s: Model) -> str {
+    let closed_now = is_closed(s.auction, s.now_ns)
+    if closed_now {
+        if s.winner_id != 0u64 {
+            return "Auction closed - Winner: ${bidder_label(s.winner_id)} at $$${s.auction.high_bid} (no bids after close)"
+        }
+        return "Auction closed - No bids placed. Start a new lot below."
+    }
+    if s.last_event == 1u64 {
+        let who = bidder_label(s.last_actor)
+        if s.last_extended {
+            return "${who} bid $$${s.last_amount} - inside final 30s, close extended by 30s!"
+        }
+        return "${who} bid $$${s.last_amount} and holds the lead."
+    }
+    if s.last_event == 2u64 { return "Bid rejected: below the minimum increment." }
+    if s.last_event == 3u64 { return "Bid rejected: the auction is already closed." }
+    if s.last_event == 4u64 { return "You already hold the highest bid." }
+    if s.last_event == 5u64 { return "Bid rejected: invalid amount." }
+    let inc_u: u64 = s.cfg.increment
+    "Place a bid or watch the simulated bidders. Minimum increment: $$${inc_u}."
+}
+
+/// Top-level draw function for `ui.web.Surface.step_with`.
+pub fn draw(s: Model, mut v: ui.View<Msg>) {
+    let closed_now = is_closed(s.auction, s.now_ns)
+    let live = is_live(s.auction, s.now_ns)
+    let rem = remaining_ns(s.auction, s.now_ns)
+    let in_window = live && rem <= WINDOW_NS
+
+    let root_bg = v.style(ui.Style.plain().with_bg(c_bg()).with_pad_all(20.0))
+    v.col("root", ui.Box { w: .Fill, h: .Fill, style: root_bg, align: .Center, justify: .Center, gap: 14.0 }, |mut v| {
+        let card_st = v.style(pad_style(c_card(), 24.0))
+        v.col("card", ui.Box { w: .Fill, max_w: 840.0, style: card_st, gap: 16.0 }, |mut v| {
+            // Header: title + live/closed status badge
+            v.row("header", ui.Box { w: .Fill, justify: .SpaceBetween, align: .Center }, |mut v| {
+                v.col("titles", ui.Box { w: .Hug, gap: 4.0 }, |mut v| {
+                    let eyebrow = v.style(st_text(12.0, ui.FACE_BOLD, c_red()))
+                    v.text("eyebrow", "RED AUCTION - LIVE LOT 1", eyebrow)
+                    v.text("title", ITEM_TITLE, v.style(st_text(28.0, ui.FACE_BOLD, c_text())))
+                    v.text("subtitle", ITEM_SUBTITLE, v.style(st_text(14.0, ui.FACE_REGULAR, c_muted())))
+                })
+                if closed_now {
+                    v.col("closed_pill", ui.Box { style: v.style(ui.Style.plain().with_bg(c_panel()).with_radius(8.0).with_pad_xy(14.0, 10.0).with_border(1.0, c_muted())) }, |mut v| {
+                        v.text("closed_label", "CLOSED", v.style(st_text(15.0, ui.FACE_BOLD, c_muted())))
+                    })
+                } else if in_window {
+                    v.col("ext_pill", ui.Box { style: v.style(ui.Style.plain().with_bg(c_red_dark()).with_radius(8.0).with_pad_xy(14.0, 10.0).with_border(1.0, c_red())) }, |mut v| {
+                        v.text("ext_label", "FINAL 30s", v.style(st_text(15.0, ui.FACE_BOLD, c_amber())))
+                    })
+                } else {
+                    v.col("live_pill", ui.Box { style: v.style(ui.Style.plain().with_bg(c_bg()).with_radius(8.0).with_pad_xy(14.0, 10.0).with_border(1.0, c_green())) }, |mut v| {
+                        v.text("live_label", "LIVE", v.style(st_text(15.0, ui.FACE_BOLD, c_green())))
+                    })
+                }
+            })
+
+            // Metrics: current price + countdown side by side
+            v.row("metrics", ui.Box { w: .Fill, gap: 14.0 }, |mut v| {
+                v.col("price_card", ui.Box { w: .Fill, style: v.style(pad_style(c_panel(), 16.0)), gap: 4.0 }, |mut v| {
+                    v.text("price_label", "CURRENT BID", v.style(st_text(12.0, ui.FACE_BOLD, c_muted())))
+                    let shown_price: u64 = if s.auction.high_bid > 0u64 { s.auction.high_bid } else { s.cfg.opening }
+                    v.text("price_value", "$$${shown_price}", v.style(st_text(42.0, ui.FACE_TABULAR_MONO, c_text())))
+                    let sub = if closed_now && s.winner_id != 0u64 {
+                        "Winner: ${bidder_label(s.winner_id)}"
+                    } else if s.auction.high_bid == 0u64 {
+                        "Opening ask - no bids yet"
+                    } else {
+                        "High bidder: ${bidder_label(s.auction.high_bidder)}"
+                    }
+                    v.text("price_sub", sub, v.style(st_text(13.0, ui.FACE_REGULAR, c_muted())))
+                })
+                v.col("clock_card", ui.Box { w: .Fill, style: v.style(pad_style(c_panel(), 16.0)), gap: 4.0 }, |mut v| {
+                    v.text("clock_label", "TIME REMAINING", v.style(st_text(12.0, ui.FACE_BOLD, if in_window { c_amber() } else { c_muted() })))
+                    v.text("clock_value", fmt_countdown(rem), v.style(st_text(42.0, ui.FACE_TABULAR_MONO, if closed_now { c_muted() } else if in_window { c_amber() } else { c_green() })))
+                    let min_next = match min_next_raw(s.auction, s.cfg) {
+                        .Some(mn) => "$$${mn}"
+                        .None => "max",
+                    }
+                    v.text("next_min", "Next min bid: ${min_next}", v.style(st_text(13.0, ui.FACE_REGULAR, c_muted())))
+                })
+            })
+
+            // Anti-snipe window meter
+            if live {
+                let frac: f32 = if in_window {
+                    rem.to_f32() / WINDOW_NS.to_f32()
+                } else {
+                    1.0
+                }
+                let clamped: f32 = if frac < 0.0 { 0.0 } else if frac > 1.0 { 1.0 } else { frac }
+                let track_w: f32 = 780.0
+                let fill_w: f32 = track_w * clamped
+                let meter_col: ui.Color = if in_window { c_amber() } else { c_green() }
+                v.col("meter_track", ui.Box {
+                    w: .Fill,
+                    h: .Fixed { pt: 6.0 },
+                    style: v.style(ui.Style { corners: .Capsule, bg: .Some(c_bg()), clip_children: true }),
+                }, |mut v| {
+                    v.col("meter_fill", ui.Box {
+                        w: .Fixed { pt: fill_w },
+                        h: .Fill,
+                        style: v.style(ui.Style { corners: .Capsule, bg: .Some(meter_col) }),
+                    }, |mut _v| {})
+                })
+            }
+
+            // Action buttons (no bid buttons rendered once closed)
+            v.row("actions", ui.Box { w: .Fill, gap: 10.0, align: .Center }, |mut v| {
+                if live {
+                    match min_next_raw(s.auction, s.cfg) {
+                        .Some(next_min) => {
+                            let inc: u64 = s.cfg.increment
+                            let next2 = next_min.saturating_add(2u64 * inc)
+                            let primary = ui.Style.plain().with_bg(c_red()).with_color(c_text()).with_radius(10.0).with_pad_all(14.0).with_font(ui.Font.sized(18.0, ui.FACE_BOLD))
+                            v.button_box("bid1", "Bid $$${next_min}", .Fill, .Fixed { pt: 54.0 }, v.style(primary), Msg.BidUser)
+                            let secondary = ui.Style.plain().with_bg(c_bg()).with_color(c_text()).with_border(1.0, c_line()).with_radius(10.0).with_pad_all(14.0).with_font(ui.Font.sized(15.0, ui.FACE_MEDIUM))
+                            v.button_box("bid2", "+2 steps ($$${next2})", .Fill, .Fixed { pt: 54.0 }, v.style(secondary), Msg.BidUserPlus2)
+                        }
+                        .None => ()
+                    }
+                } else {
+                    v.col("closed_note", ui.Box { w: .Fill, style: v.style(pad_style(c_bg(), 14.0)), justify: .Center, align: .Center }, |mut v| {
+                        v.text("closed_note_txt", "Bidding closed - late bids are rejected by the core", v.style(st_text(15.0, ui.FACE_MEDIUM, c_muted())))
+                    })
+                }
+            })
+
+            // Status banner
+            let banner_bg: ui.Color = if closed_now { c_bg() } else if s.last_extended || in_window { c_red_dark() } else { c_bg() }
+            v.col("banner", ui.Box { w: .Fill, style: v.style(ui.Style.plain().with_bg(banner_bg).with_radius(10.0).with_pad_all(12.0).with_border(1.0, c_line())), gap: 4.0 }, |mut v| {
+                v.text("banner_line1", banner_text(s), v.style(st_text(14.0, ui.FACE_MEDIUM, c_text())))
+                let inc_u: u64 = s.cfg.increment
+                let rule = "Min increment $$${inc_u} | bids in final 30s extend close to >=30s from bid | ${s.auction.bid_count} accepted bids"
+                v.text("banner_rule", rule, v.style(st_text(12.0, ui.FACE_REGULAR, c_muted())))
+            })
+
+            // Simulated bidders table
+            v.col("bots", ui.Box { w: .Fill, style: v.style(pad_style(c_panel(), 14.0)), gap: 8.0 }, |mut v| {
+                v.text("bots_title", "SIMULATED BIDDERS (SAME BID RULES AS YOU)", v.style(st_text(11.0, ui.FACE_BOLD, c_muted())))
+                for slot in 0u64..BOT_SLOTS {
+                    let id = bot_bidder_id(slot)
+                    let is_leader = s.auction.high_bidder == id
+                    let row_st = v.style(ui.Style.plain().with_bg(if is_leader { c_red_dark() } else { c_card() }).with_radius(8.0).with_pad_xy(10.0, 6.0))
+                    v.row_ix(slot, ui.Box { w: .Fill, style: row_st, justify: .SpaceBetween, align: .Center }, |mut v| {
+                        v.text("bname", bidder_label(id), v.style(st_text(14.0, ui.FACE_MEDIUM, c_text())))
+                        let state_txt = if !live {
+                            "Done"
+                        } else if is_leader {
+                            "Leading at $$${s.auction.high_bid}"
+                        } else {
+                            "Max willing: $$${bot_limit(slot)}"
+                        }
+                        v.text("bstate", state_txt, v.style(st_text(13.0, ui.FACE_REGULAR, if is_leader { c_amber() } else { c_muted() })))
+                    })
+                }
+            })
+        })
+
+        // Deterministic key for the initial timer bootstrap (`root/footer_bar/nudge`).
+        v.row("footer_bar", ui.Box { w: .Fill, max_w: 840.0, justify: .SpaceBetween, align: .Center, gap: 10.0 }, |mut v| {
+            let ghost = ui.Style.plain().with_bg(c_card()).with_color(c_muted()).with_border(1.0, c_line()).with_radius(8.0).with_pad_all(10.0).with_font(ui.Font.sized(13.0, ui.FACE_MEDIUM))
+            v.button_box("nudge", "Nudge bots", .Hug, .Fixed { pt: 38.0 }, v.style(ghost), Msg.Nudge)
+            v.button_box("restart", "Restart lot", .Hug, .Fixed { pt: 38.0 }, v.style(ghost), Msg.Restart)
+        })
+    })
+}
+

@@ -1,0 +1,159 @@
+/// Hostless tests of the `ui` + `ui.web.Surface` layer driving `Model` through real widget events,
+/// `cmds.after` timer wakeups, and injected frame clock — no browser or GPU required.
+namespace auction
+
+priv fn press_key(mut surf: ui.web.Surface<Msg>, mut m: Model, bits: u64, now_ns: u64) -> Model {
+    m.now_ns = now_ns
+    let _ = surf.step_with(
+        mut m, now_ns,
+        ui.engine.EV_A11Y_ACTION, ui.engine.A11Y_ACT_PRESS,
+        bits.to_u32().to_i32(), (bits >> 32u64).to_u32().to_i32(),
+        draw, on,
+    )
+    m
+}
+
+priv fn frame_step(mut surf: ui.web.Surface<Msg>, mut m: Model, now_ns: u64) -> Model {
+    m.now_ns = now_ns
+    let _ = surf.step_with(mut m, now_ns, 0u32, 0u32, 0, 0, draw, on)
+    m
+}
+
+priv fn zero_node() -> ui.engine.A11yNode {
+    ui.engine.A11yNode {
+        id: 0u64, parent: 0u64, x: 0.0, y: 0.0, w: 0.0, h: 0.0,
+        label_at: 0u32, label_len: 0u32, value_at: 0u32, value_len: 0u32,
+        pos_in_set: 0u32, set_size: 0u32, role: 0u8, flags: 0u8, reserved: 0u16, pad: 0u32,
+    }
+}
+
+@tag("host")
+test "ui surface: bidding, timers, anti-snipe window, close (timer stops, no bid UI), and restart" {
+    let surf = ui.web.Surface.open<Msg>(920.0, 860.0, true)
+    surf.win.prefer(.Instant)
+    let m = init_model(0u64)
+
+    // Initial frame renders the live auction; timer bootstrap happens via `nudge` (as in `frame.blood`).
+    m.now_ns = 0u64
+    let h0 = surf.step_with(mut m, 0u64, 0u32, 0u32, 0, 0, draw, on)
+    assert h0.quads > 0u32
+    assert !m.bootstrapped
+    assert m.auction.high_bid == 0u64
+    assert m.auction.bid_count == 0u64
+
+    let nudge_bits = nudge_key_bits()
+    m = press_key(mut surf, mut m, nudge_bits, 0u64)
+    assert m.bootstrapped
+    assert m.timer_armed
+    assert is_live(m.auction, m.now_ns)
+
+    // Advance one timer tick (200ms); timer reschedules itself while live.
+    m = frame_step(mut surf, mut m, 200_000_000u64)
+    assert m.timer_armed
+
+    // Press primary "Bid $..." button -> user places opening bid through effectful core (`FrameClock`).
+    let bid1_bits = ui.key("root").child("card").child("actions").child("bid1").bits
+    m = press_key(mut surf, mut m, bid1_bits, 400_000_000u64)
+    assert m.auction.high_bid == m.cfg.opening
+    assert m.auction.high_bidder == USER_BIDDER_RAW
+    assert m.last_amount == m.cfg.opening
+
+    // Press "+2 steps" button: user is already leading, so core rejects with AlreadyLeading.
+    let bid2_bits = ui.key("root").child("card").child("actions").child("bid2").bits
+    m = press_key(mut surf, mut m, bid2_bits, 500_000_000u64)
+    assert m.auction.high_bid == m.cfg.opening
+    assert m.auction.bid_count == 1u64
+
+    // Restart resets to a fresh live lot at the injected clock time and keeps timer armed.
+    let restart_bits = ui.key("root").child("footer_bar").child("restart").bits
+    m = press_key(mut surf, mut m, restart_bits, 1_000_000_000u64)
+    assert m.auction.started_at_ns == m.now_ns
+    assert m.auction.bid_count == 0u64
+    assert is_live(m.auction, m.now_ns)
+    assert m.timer_armed
+
+    // Drive frames forward past the initial deadline; anti-snipe extensions and bot bids
+    // keep moving close while active, then the auction closes and the timer chain stops.
+    let t = m.now_ns
+    let guard = 0u64
+    while !m.auction.closed && guard < 2000u64 {
+        t = t + 1_000_000_000u64
+        m = frame_step(mut surf, mut m, t)
+        guard = guard + 1u64
+    }
+    assert m.auction.closed
+    assert is_closed(m.auction, m.now_ns)
+    assert !m.timer_armed
+
+    let closed_high = m.auction.high_bid
+    let closed_count = m.auction.bid_count
+    let closed_bidder = m.auction.high_bidder
+
+    // Pressing the old key of `bid1` after close does nothing: button is not rendered and core rejects late bids.
+    m = press_key(mut surf, mut m, bid1_bits, m.now_ns + 5_000_000_000u64)
+    assert m.auction.high_bid == closed_high
+    assert m.auction.bid_count == closed_count
+    assert m.auction.high_bidder == closed_bidder
+    assert m.auction.closed
+}
+
+@tag("host")
+test "ui surface controls and text expose bid buttons before close and none after close" {
+    let surf = ui.web.Surface.open<Msg>(920.0, 860.0, true)
+    surf.win.prefer(.Instant)
+    let m = init_model(0u64)
+    m = frame_step(mut surf, mut m, 0u64) // commit initial layout first (same as `frame.step_surface`)
+    m = press_key(mut surf, mut m, nudge_key_bits(), 0u64)
+    assert m.timer_armed
+
+    let nodes: [ui.engine.A11yNode; 64] = [zero_node(); 64]
+    let names: [u8; 16384] = [0u8; 16384]
+
+    let n0 = surf.copy_controls(mut nodes)
+    let nb0 = surf.copy_names(mut names)
+    assert n0 > 0u32 && nb0 > 0u32
+    let has_bid_label_0 = false
+    for i in 0u64..n0.to_u64() {
+        let lo = nodes[i].label_at.to_u64()
+        let hi = lo + nodes[i].label_len.to_u64()
+        let s = std.text.from_utf8_slice(names[lo..hi]) ?? ""
+        if s.starts_with("Bid $") { has_bid_label_0 = true }
+    }
+    assert has_bid_label_0
+
+    // User bids once so there is a winner, then step forward until closed.
+    let bid1_bits = ui.key("root").child("card").child("actions").child("bid1").bits
+    m = press_key(mut surf, mut m, bid1_bits, 10_000_000u64)
+    assert m.auction.bid_count > 0u64
+
+    let t = m.now_ns
+    let guard = 0u64
+    while !m.auction.closed && guard < 2000u64 {
+        t = t + 1_000_000_000u64
+        m = frame_step(mut surf, mut m, t)
+        guard = guard + 1u64
+    }
+    assert m.auction.closed
+    assert is_closed(m.auction, m.now_ns)
+
+    // One more frame so `draw` renders the closed tree with latched `closed = true`.
+    m = frame_step(mut surf, mut m, m.now_ns + 10_000_000u64)
+
+    let n1 = surf.copy_controls(mut nodes)
+    let _ = surf.copy_names(mut names)
+    let has_bid_label_1 = false
+    for i in 0u64..n1.to_u64() {
+        let lo = nodes[i].label_at.to_u64()
+        let hi = lo + nodes[i].label_len.to_u64()
+        let s = std.text.from_utf8_slice(names[lo..hi]) ?? ""
+        if s.starts_with("Bid $") { has_bid_label_1 = true }
+    }
+    assert !has_bid_label_1
+
+    // Drawn text includes CLOSED badge and winner announcement.
+    let tbuf: [u8; 32768] = [0u8; 32768]
+    let tn = surf.copy_text(mut tbuf)
+    let tstr = std.text.from_utf8_slice(tbuf[0u64..tn.to_u64()]) ?? ""
+    assert tstr.contains("CLOSED")
+    assert tstr.contains("Winner:")
+}
