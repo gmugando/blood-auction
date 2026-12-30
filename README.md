@@ -36,6 +36,22 @@ Open **http://127.0.0.1:8080/** in Chrome or Edge.
 
 On load the app boots `surface.wasm`, renders its first frame, delivers an internal `Msg.Start` directly to `on` via `ui.dispatch_with` (no automation/nudge button, no fake widget press), arms a 200ms `cmds.after(Msg.Tick)` timer loop while live, runs Bot Ada / Bot Grace / Bot Alan, applies the exact close top-up rule, latches closed at `now >= ends_at`, stops timers after close, shows the single winner (or "No bids"), removes all bid buttons once closed, and offers **Restart lot** to open a fresh lot.
 
+### GitHub Pages hosting (free)
+
+The live site is hosted free on **GitHub Pages** because the repository is public, using **Deploy from a branch** (`gh-pages` branch, `/` root):
+
+- **URL:** https://gmugando.github.io/blood-auction/ (HTTPS is enforced automatically, which WebGPU requires outside `localhost`; all asset URLs in `web/` are relative so they work under the `/blood-auction/` path).
+- **Publishing updates:** `scripts/deploy-pages.ps1` copies the contents of `web/` to the **root** of the `gh-pages` branch (via git tree objects, without switching your local branch or touching your working tree) and adds `.nojekyll` so Jekyll is skipped.
+  ```powershell
+  .\scripts\deploy-pages.ps1            # publish current web/
+  .\scripts\deploy-pages.ps1 -Rebuild   # rebuild surface.wasm + run Wasm smoke test first, then publish
+  ```
+- **Testing the live site in headless Chrome:**
+  ```powershell
+  node .\scripts\browser-smoke.mjs https://gmugando.github.io/blood-auction/
+  ```
+  (Omit the URL argument to run `browser-smoke.mjs` against a local ephemeral server instead.)
+
 ---
 
 ## Architecture and file map
@@ -71,6 +87,7 @@ blood-auction/
     ├── wasm-smoke.mjs           # drives surface.wasm through the real web/window.js in Node
     ├── browser-smoke.mjs        # drives the app in real headless Chrome/Edge over HTTP (WebGPU)
     ├── screenshot.mjs           # captures docs/screenshot.png using its own ephemeral server
+    ├── deploy-pages.ps1         # publishes web/ to the root of the gh-pages branch (GitHub Pages)
     └── serve.mjs                # zero-dependency static HTTP server for web/
 ```
 

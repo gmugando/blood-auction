@@ -23,16 +23,22 @@ New-Item -ItemType Directory -Path $tmpDir | Out-Null
 $env:GIT_INDEX_FILE = Join-Path $tmpDir "index"
 
 try {
+    # Stage web/ files in a temp index (byte-identical, no CRLF conversion), then extract the
+    # `web` subtree so its CONTENTS (index.html, surface.wasm, ...) sit at the branch root.
+    # Note: git index paths are always relative to repo root, so we unwrap the `web/` prefix.
     Push-Location $webDir
     try {
-        # Stage a clean tree whose root is the contents of web/ (byte-identical, no CRLF conversion).
         git -c core.autocrlf=false add -A .
         if ($LASTEXITCODE -ne 0) { throw "git add failed" }
     } finally {
         Pop-Location
     }
+    $outerTree = (git write-tree).Trim()
+    $webTree = (git rev-parse "$outerTree`:web").Trim()
+    git read-tree $webTree
+    if ($LASTEXITCODE -ne 0) { throw "git read-tree failed" }
 
-    # Empty .nojekyll marker at branch root.
+    # Empty .nojekyll marker at branch root (skips Jekyll processing).
     $emptyFile = Join-Path $tmpDir "empty"
     [System.IO.File]::WriteAllBytes($emptyFile, [byte[]]@())
     $emptyBlob = (git hash-object -w $emptyFile).Trim()
@@ -41,6 +47,10 @@ try {
 
     $tree = (git write-tree).Trim()
     if (-not $tree) { throw "git write-tree failed" }
+    $rootEntries = @(git ls-tree --name-only $tree)
+    foreach ($required in @("index.html", "surface.wasm", "host.js", "ui.wgsl")) {
+        if ($rootEntries -notcontains $required) { throw "Refusing to publish: '$required' missing from branch root (got: $($rootEntries -join ', '))" }
+    }
 
     $parent = git rev-parse --verify --quiet "refs/remotes/origin/gh-pages"
     if ($LASTEXITCODE -eq 0 -and $parent) {

@@ -5,7 +5,9 @@
 //  - clicking "Bid $..." places a real bid through the Blood core
 //  - advancing the virtual clock closes the auction (bid buttons removed, winner shown)
 //  - "Restart lot" reopens a live auction
-// Usage: node scripts/browser-smoke.mjs
+// Usage: node scripts/browser-smoke.mjs [url]
+//   With no argument, serves local web/ from an ephemeral port. Pass a URL (e.g. the GitHub Pages
+//   site) to test an already-hosted deployment directly.
 import { spawn } from 'node:child_process'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { existsSync } from 'node:fs'
@@ -27,10 +29,15 @@ if (!chrome) throw new Error('Chrome or Edge executable not found (set CHROME_PA
 const sleep = ms => new Promise(r => setTimeout(r, ms))
 
 async function main() {
-  const server = createStaticServer()
-  await new Promise(r => server.listen(0, '127.0.0.1', r))
-  const port = server.address().port
-  const baseUrl = `http://127.0.0.1:${port}/`
+  let server = null
+  let baseUrl = process.argv[2] || null
+  if (!baseUrl) {
+    server = createStaticServer()
+    await new Promise(r => server.listen(0, '127.0.0.1', r))
+    const port = server.address().port
+    baseUrl = `http://127.0.0.1:${port}/`
+  }
+  console.log(`Testing UI at ${baseUrl}`)
 
   const userDataDir = await mkdtemp(join(tmpdir(), 'red-auction-chrome-'))
   const proc = spawn(chrome, [
@@ -185,7 +192,7 @@ async function main() {
   } finally {
     try { if (ws) ws.close() } catch {}
     try { proc.kill() } catch {}
-    await new Promise(r => server.close(r))
+    if (server) await new Promise(r => server.close(r))
     await rm(userDataDir, { recursive: true, force: true }).catch(() => {})
   }
 }
