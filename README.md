@@ -1,6 +1,6 @@
 # Red Auction — Live Auction in Blood (`pkg/ui` + `ui.web`)
 
-**Live demo (GitHub Pages):** [https://gmugando.github.io/blood-auction/](https://gmugando.github.io/blood-auction/) — hosted free on GitHub Pages from the `gh-pages` branch (open in Chrome or Edge with WebGPU). Republish updates with `.\scripts\deploy-pages.ps1`.
+**Live demo (GitHub Pages):** [https://gmugando.github.io/blood-auction/](https://gmugando.github.io/blood-auction/)
 
 ![Live auction UI running in Chrome via ui.web and WebGPU](docs/screenshot.png)
 
